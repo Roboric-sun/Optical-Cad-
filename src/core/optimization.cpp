@@ -6,6 +6,28 @@
 #include <set>
 
 namespace optics {
+static bool angularMerit(MeritKind kind) {
+    return kind == MeritKind::AngularRMS || kind == MeritKind::AngularMagnificationX ||
+           kind == MeritKind::AngularMagnificationY;
+}
+
+void detail::validateMeritDomain(const SequentialSystem& system, const OptimizationPlan& plan, bool changingGeometry) {
+    if (system.afocalImageSpace) {
+        if (changingGeometry && (plan.refocus || std::any_of(plan.variables.begin(), plan.variables.end(), [&](const auto& v) {
+                return v.parameter == VariableParameter::Defocus ||
+                       (v.parameter == VariableParameter::Thickness && v.surface + 1 == system.surfaces.size());
+            })))
+            throw std::invalid_argument("В афокальном расчёте плоскость изображения не является переменной");
+        for (const auto& operand : plan.operands)
+            if (!angularMerit(operand.kind) && operand.kind != MeritKind::Throughput &&
+                operand.kind != MeritKind::TotalTrack && operand.kind != MeritKind::EdgeThickness &&
+                operand.kind != MeritKind::WavefrontRMS)
+                throw std::invalid_argument("Для афокального пучка выберите угловой критерий функции качества");
+    } else if (std::any_of(plan.operands.begin(), plan.operands.end(),
+                           [](const MeritOperand& operand) { return angularMerit(operand.kind); })) {
+        throw std::invalid_argument("Угловой критерий требует афокального пространства");
+    }
+}
 int asphericOrder(VariableParameter p) {
     if (p >= VariableParameter::A4 && p <= VariableParameter::A10) return 4 + 2 * (int(p) - int(VariableParameter::A4));
     if (p >= VariableParameter::A12 && p <= VariableParameter::A22) return 12 + 2 * (int(p) - int(VariableParameter::A12));
@@ -81,7 +103,7 @@ std::vector<std::string> OptimizationPlan::validate(const SequentialSystem& s) c
         errors.push_back("Автофокус конфликтует со связями толщины до изображения");
     double weights = 0;
     for (auto& o : operands) {
-        if (int(o.kind) < 0 || int(o.kind) > int(MeritKind::EdgeThickness) || o.field < -1 ||
+        if (int(o.kind) < 0 || int(o.kind) > int(MeritKind::AngularMagnificationY) || o.field < -1 ||
             (o.field >= 0 && size_t(o.field) >= s.fields.size()) || !std::isfinite(o.target) ||
             !std::isfinite(o.scale) || o.scale <= 0 || !std::isfinite(o.weight) || o.weight <= 0 ||
             !std::isfinite(o.frequency) || !std::isfinite(o.height) || o.surface > 499)
@@ -93,7 +115,7 @@ std::vector<std::string> OptimizationPlan::validate(const SequentialSystem& s) c
             (s.surfaces.size()<2 || o.surface >= s.surfaces.size()-1 || !std::isfinite(o.height) || o.height < 0))
             errors.push_back("Толщина края требует пару поверхностей и высоту ≥ 0");
         if((hasCoordinates(s)||usesAdvancedSurfaces(s)) && o.kind!=MeritKind::SpotRMS && o.kind!=MeritKind::CentroidX &&
-           o.kind!=MeritKind::CentroidY && o.kind!=MeritKind::Throughput)
+           o.kind!=MeritKind::CentroidY && o.kind!=MeritKind::Throughput && !angularMerit(o.kind))
             errors.push_back("В локальных системах доступны геометрическое пятно, центры и пропускание");
         weights += o.weight;
     }
@@ -112,6 +134,23 @@ OptimizationPlan defaultOptimization(const SequentialSystem& s, const Catalog& c
         if (p.variables.size() == 63)
             break;
     }
+    if (s.afocalImageSpace) {
+        for (size_t i = 0; i + 1 < s.surfaces.size() && p.variables.size() < 64; ++i) {
+            const auto& surface = s.surfaces[i];
+            const double gap = surface.thickness;
+            if (surface.coordinateOnly || gap <= 0 || isSolved(s, SolveParameter::Thickness, i)) continue;
+            p.variables.push_back({VariableParameter::Thickness, i, .8 * gap, 1.2 * gap, .02 * gap});
+        }
+        p.operands.push_back({MeritKind::AngularRMS, -1, 0, 1, 1});
+        if (!s.fields.empty()) {
+            try {
+                const auto m = angularScale(s, c, s.fields.front()).matrix;
+                p.operands.push_back({MeritKind::AngularMagnificationX, 0, m[0], .01 * std::max(1., std::abs(m[0])), 1});
+                p.operands.push_back({MeritKind::AngularMagnificationY, 0, m[3], .01 * std::max(1., std::abs(m[3])), 1});
+            } catch (const std::exception&) {}
+        }
+        return p;
+    }
     p.variables.push_back({VariableParameter::Defocus, 0, s.defocus - 10, s.defocus + 10, .5});
     p.operands.push_back({MeritKind::SpotRMS, -1, 0, .01, 1});
     try {
@@ -125,6 +164,7 @@ OptimizationPlan defaultOptimization(const SequentialSystem& s, const Catalog& c
 }
 MeritEvaluation evaluateMerit(const SequentialSystem& s, const Catalog& c,
                              const OptimizationPlan& p) {
+    detail::validateMeritDomain(s, p);
     auto errors = p.validate(s);
     if (!errors.empty()) throw std::invalid_argument(errors.front());
     if (!s.solves.empty()) return evaluateMerit(resolvedSystem(s, c), c, p);
@@ -137,7 +177,7 @@ MeritEvaluation evaluateMerit(const SequentialSystem& s, const Catalog& c,
     const bool needSpots = p.minimumThroughput > 0 ||
         std::any_of(p.operands.begin(), p.operands.end(), [](auto o) {
             return o.kind == MeritKind::SpotRMS || o.kind == MeritKind::CentroidX ||
-                   o.kind == MeritKind::CentroidY || o.kind == MeritKind::Throughput;
+                   o.kind == MeritKind::CentroidY || o.kind == MeritKind::Throughput || o.kind == MeritKind::AngularRMS;
         });
     if (needSpots) {
         double waveWeights = 0;
@@ -148,7 +188,7 @@ MeritEvaluation evaluateMerit(const SequentialSystem& s, const Catalog& c,
             ++groups[w.um].second;
         }
         for (auto f : s.fields) {
-            auto sp = spot(s, c, f, p.pupilGrid);
+            auto sp = s.afocalImageSpace ? angularSpot(s, c, f, p.pupilGrid) : spot(s, c, f, p.pupilGrid);
             const double incident = double(sp.launched) / s.wavelengths.size() * waveWeights;
             double transmitted = 0, surviving = 0;
             for (auto sample : sp.samples)
@@ -168,11 +208,22 @@ MeritEvaluation evaluateMerit(const SequentialSystem& s, const Catalog& c,
     double weights = 0;
     for (const auto& o : p.operands) weights += o.weight;
     std::map<size_t, Diffraction> diffractionCache;
+    std::map<size_t, AngularScale> angularCache;
     std::optional<AnalysisCurve> distortionCache;
     std::map<std::pair<size_t,size_t>,double> waveCache;
     for (const auto& o : p.operands) {
         auto value = [&](size_t f, size_t wave) {
             switch (o.kind) {
+            case MeritKind::AngularRMS: {
+                const auto& sp = spots.at(f);
+                if (sp.traceFailed() || !std::isfinite(sp.rms))
+                    throw std::runtime_error("Недостаточно лучей для углового RMS в функции качества");
+                return sp.rms * arcminutesPerRadian;
+            }
+            case MeritKind::AngularMagnificationX:
+            case MeritKind::AngularMagnificationY:
+                if (!angularCache.contains(f)) angularCache[f] = angularScale(s, c, s.fields[f]);
+                return angularCache.at(f).matrix[o.kind == MeritKind::AngularMagnificationX ? 0 : 3];
             case MeritKind::SpotRMS:
             case MeritKind::CentroidX:
             case MeritKind::CentroidY: {

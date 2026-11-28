@@ -36,7 +36,7 @@ struct Results {
     QSet<int> hidden;
     size_t displayRays = 80;
     int layoutRays = 13, layoutStart = 0, layoutEnd = 0;
-    bool onlySelectedLayoutField = false;
+    bool onlySelectedLayoutField = false, angularSpots = false;
 };
 std::shared_ptr<Results> sequentialAnalysis(Project, int, std::shared_ptr<std::atomic<bool>>);
 QString viewName(View);

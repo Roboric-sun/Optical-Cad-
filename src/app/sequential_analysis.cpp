@@ -12,27 +12,28 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
     const Project& model = result->project;
     const int field = result->field;
     auto errors = model.system.validate(model.catalog);
-    const auto limitation=zemaxAnalysisLimitation(model);
+    const bool angular = model.system.afocalImageSpace;
     const auto importWarnings = model.workspace["zemaxImport"].toObject()["warnings"].toArray();
     for (const auto& warning : importWarnings) {
         if (!result->geometryWarning.isEmpty()) result->geometryWarning += '\n';
         result->geometryWarning += warning.toString();
     }
-    if(errors.empty() && !limitation.isEmpty()) {
-        result->spots.resize(model.system.fields.size());
-        for(auto& sp:result->spots)sp.rms=std::numeric_limits<double>::quiet_NaN();
-        result->summary=limitation;
+    if (angular) {
         if (!result->geometryWarning.isEmpty()) result->geometryWarning += '\n';
-        result->geometryWarning += limitation;
-        result->waveError=result->diffractionError=result->fanError=limitation;
-        return result;
+        result->geometryWarning += "Афокальное пространство · анализ выходных углов в угловых минутах.";
+    }
+    if (model.system.virtualImage) {
+        if (!result->geometryWarning.isEmpty()) result->geometryWarning += '\n';
+        result->geometryWarning += "Виртуальное изображение · обратная проекция выходящих лучей показана пунктиром.";
     }
     if (!errors.empty())
         result->error = "Исправьте данные: " + QString::fromStdString(errors.front());
     else
         try {
-            result->spots =
-                fieldSpots(model.system, model.catalog, [&] { return cancelled->load(); });
+            const auto stopped = [&] { return cancelled->load(); };
+            result->angularSpots = angular;
+            result->spots = angular ? fieldAngularSpots(model.system, model.catalog, stopped)
+                                    : fieldSpots(model.system, model.catalog, stopped);
             if (cancelled->load())
                 return result;
             auto f = model.system.fields.at(field);
@@ -53,21 +54,29 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
             } catch (const std::exception& e) {
                 result->diffractionError = QString::fromStdString(e.what());
             }
-            try {
-                result->curves[0] = longitudinalAberration(model.system, model.catalog);
-            } catch (...) {
+            if (!angular) {
+                try {
+                    result->curves[0] = longitudinalAberration(model.system, model.catalog);
+                } catch (...) {
+                }
+                try {
+                    result->curves[1] = fieldCurvature(model.system, model.catalog);
+                } catch (...) {
+                }
+                try {
+                    result->curves[2] = chromaticFocus(model.system, model.catalog);
+                } catch (...) {
+                }
+                if (!result->spots[field].traceFailed()) result->curves[3] = geometricMTF(result->spots[field]);
             }
-            try {
-                result->curves[1] = fieldCurvature(model.system, model.catalog);
-            } catch (...) {
-            }
-            try {
-                result->curves[2] = chromaticFocus(model.system, model.catalog);
-            } catch (...) {
-            }
-            if (!result->spots[field].traceFailed()) result->curves[3] = geometricMTF(result->spots[field]);
             QString focus;
-            try {
+            if (angular) {
+                focus = "Афокальное пространство";
+                try {
+                    const auto m = angularScale(model.system, model.catalog, f).matrix;
+                    focus += QString(" · Увеличение X %1×, Y %2×").arg(m[0], 0, 'g', 5).arg(m[3], 0, 'g', 5);
+                } catch (const std::exception&) {}
+            } else try {
                 auto p = paraxial(model.system, model.catalog,
                                   model.system.wavelengths[model.system.primary].um);
                 focus = QString("EFL %1 мм · %2 f/%3").arg(p.efl, 0, 'f', 3)
@@ -87,6 +96,7 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
                 }
             }
             const auto& spot = result->spots[field];
+            if (model.system.virtualImage) focus += " · Виртуальное изображение";
             if (spot.launched && spot.samples.size() < spot.launched)
                 focus += QString(" · Лучи %1/%2").arg(spot.samples.size()).arg(spot.launched);
             if (spot.traceFailed()) focus += " · Ошибка трассировки";
@@ -106,13 +116,14 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
             if (!importWarnings.isEmpty()) focus += QString(" · Предупреждения ZMX: %1").arg(importWarnings.size());
             result->summary =
                 QString("Режим: последовательный    %1    Полей: %2    Волн: %3   "
-                        " RMS: %4 мкм    Готово")
+                        " RMS: %4 %5    Готово")
                     .arg(focus)
                     .arg(model.system.fields.size())
                     .arg(model.system.wavelengths.size())
                     .arg(!spot.traceFailed() && std::isfinite(spot.rms)
-                             ? QString::number(result->spots[field].rms * 1000, 'f', 3)
-                             : QStringLiteral("—"));
+                             ? QString::number(spot.rms * (angular ? arcminutesPerRadian : 1000), 'f', 3)
+                             : QStringLiteral("—"))
+                    .arg(angular ? "угл. мин" : "мкм");
         } catch (const std::exception& e) {
             result->error = QString::fromStdString(e.what());
         }

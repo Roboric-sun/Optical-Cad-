@@ -408,7 +408,7 @@ Project importZemax(const QByteArray& bytes, const Catalog& catalog) {
         }
         if(a.thickness<0 && i+2==rows.size() && !reflected && !a.coordinateOnly) {
             s.defocus=a.thickness;a.thickness=0;
-            warn("Виртуальное изображение: отрицательный последний промежуток сохранён в defocus; текущая трассировка CAD не рассчитывает обратную проекцию к этому изображению.");
+            s.virtualImage = !afocal;
         }
         s.surfaces.push_back(a);
         sourceSurfaceNumbers.append(int(i));
@@ -447,10 +447,10 @@ Project importZemax(const QByteArray& bytes, const Catalog& catalog) {
         s.pupilDiameter = 2 * (apertureSurface.clearRadius > 0 ? apertureSurface.clearRadius : apertureSurface.semiDiameter) / magnification;
         warn("FLOA преобразована в фиксированный диаметр зрачка на первичной длине волны; это определение не пересчитывается автоматически после изменения схемы.");
     } else if (objectNA == 0) s.pupilDiameter*=pupilScale(s,p.catalog);
+    s.afocalImageSpace = afocal;
     const auto errors=s.validate(p.catalog);
     if(!errors.empty())fail(QString::fromStdString(errors.front()));
     p.mode=0;
-    if(afocal)warn("Афокальное пространство Zemax: CAD показывает геометрию; анализы в мм не эквивалентны угловым анализам Zemax. Угловые OPD/PSF/MTF не поддерживаются.");
     p.workspace["zemaxImport"]=QJsonObject{{"afocalImageSpace",afocal},{"virtualImage",s.defocus<0},
         {"floatByStop",floatByStop},{"sourceSurfaceNumbers",sourceSurfaceNumbers},{"warnings",warnings}};
     p.workspace["importNotes"]="Zemax ZMX: sequential prescription imported in mm/um. "
@@ -458,13 +458,4 @@ Project importZemax(const QByteArray& bytes, const Catalog& catalog) {
         "DIAM is used for geometry; explicit apertures control clipping. "
         "Scalar Optical CAD tracing does not reproduce Zemax polarization or all analysis conventions.";
     return p;
-}
-
-QString zemaxAnalysisLimitation(const Project& p) {
-    const auto imported=p.workspace["zemaxImport"].toObject();
-    if(imported["virtualImage"].toBool())
-        return "Zemax: геометрия виртуального изображения импортирована; обратная проекция и анализы изображения пока не поддержаны.";
-    if(imported["afocalImageSpace"].toBool())
-        return "Zemax: афокальная геометрия импортирована; угловые анализы изображения пока не поддержаны.";
-    return {};
 }

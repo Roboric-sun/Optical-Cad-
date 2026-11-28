@@ -2,6 +2,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileDialog>
@@ -170,5 +171,25 @@ size_t coatingGUIChecks(Window& window) {
     window.findChild<QAction*>("undoAction")->trigger();
     check(designOnly(serializeProject(window.project())) == designOnly(preOptimization),
           "Undo restores the full prescription after thermal optimization");
+    bool spotPreviewWorked = false;
+    QTimer::singleShot(0, &window, [&] {
+        auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+        if (!dialog) return;
+        auto* objective = dialog->findChild<QComboBox*>("thermalGeometryObjective");
+        auto* run = dialog->findChild<QPushButton*>("runThermalGeometryButton");
+        auto* details = dialog->findChild<QPlainTextEdit*>("thermalGeometryReport");
+        auto* buttons = dialog->findChild<QDialogButtonBox*>();
+        if (objective && run && details && buttons) {
+            objective->setCurrentIndex(1);
+            run->click();
+            spotPreviewWorked = QTest::qWaitFor([&] { return buttons->button(QDialogButtonBox::Ok)->isEnabled(); }, 8000) &&
+                details->toPlainText().contains("RMS пятна по полям") &&
+                details->toPlainText().contains("Нагрев · поле 3");
+        }
+        dialog->reject();
+    });
+    thermalGeometry->trigger();
+    check(spotPreviewWorked && designOnly(serializeProject(window.project())) == designOnly(preOptimization),
+          "GUI previews polychromatic thermal spots without modifying the design");
     return count;
 }

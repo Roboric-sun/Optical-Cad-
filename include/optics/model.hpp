@@ -32,6 +32,10 @@ struct MaterialData {
                !ignoreExpansion && transmission.empty();
     }
 };
+struct CatalogDispersion {
+    int formula = 0;
+    std::vector<double> coefficients;
+};
 struct Material {
     std::string name = "AIR";
     std::array<double, 3> b{}, c{};
@@ -42,6 +46,7 @@ struct Material {
     double indexOffset=0; // wavelength independent manufacturing Δn, applied after dispersion
     double index(double wavelength_um) const;
     MaterialData data{};
+    std::optional<CatalogDispersion> dispersion = std::nullopt;
     double absorptionPerMm(double wavelengthUm) const;
 };
 class Catalog {
@@ -50,7 +55,7 @@ class Catalog {
     std::vector<Material> materials;
     const Material& get(const std::string& name) const;
     void add(Material material);
-    void importAGF(const std::string& text, const MaterialOrigin& origin = {}); // Schott (1), Sellmeier 1 (2)
+    void importAGF(const std::string& text, const MaterialOrigin& origin = {});
 };
 struct Coating {
     std::vector<FilmLayer> layers;
@@ -141,6 +146,8 @@ struct SequentialSystem {
     double apodizationFactor = 0;
     bool signedMirrorSpacing = false; // fixed-axis signed gaps in imported prescriptions
     std::optional<Vec3> inputStokes = std::nullopt;
+    bool virtualImage = false; // extend the outgoing rays to a virtual image plane
+    bool afocalImageSpace = false; // analyze exit directions instead of a finite image
     double imageZ() const;
     double imageZ(const Catalog&) const;
     std::vector<double> vertices() const;
@@ -199,6 +206,7 @@ struct RayTrace {
     size_t failedSurface = 0;
     std::optional<Polarization> exitPolarization = std::nullopt;
     double bulkAbsorbedPower = 0;
+    bool backwardImageProjection = false;
 };
 struct SurfaceHit {
     Vec3 point, normal;
@@ -248,6 +256,15 @@ struct Spot {
     }
 };
 Spot spot(const SequentialSystem&, const Catalog&, Field, int grid = 0);
+inline constexpr double arcminutesPerRadian = 60 / deg;
+// Spot coordinates and radii in radians in the output frame.
+Spot angularSpot(const SequentialSystem&, const Catalog&, Field, int grid = 0);
+std::vector<Spot> fieldAngularSpots(const SequentialSystem&, const Catalog&, const std::function<bool()>& cancelled);
+struct AngularScale {
+    Vec3 chiefRadians;
+    std::array<double, 4> matrix; // derivatives of (output X, output Y) w.r.t. input (X, Y)
+};
+AngularScale angularScale(const SequentialSystem&, const Catalog&, Field);
 // Measure on the normal image plane, or on the nominal plane after a
 // selected surface while keeping the aperture and ray launching of the full system.
 std::vector<Spot> fieldSpots(const SequentialSystem&, const Catalog&,
@@ -264,6 +281,7 @@ struct Diffraction {
     int size = 64;
     double pixelUm = 0;
     std::vector<double> psf, frequency, mtfX, mtfY;
+    double pixelArcmin = 0; // positive for angular PSF, with frequency in cycles/arcmin
 };
 Diffraction diffraction(const SequentialSystem&, const Catalog&, Field, int size = 64);
 // Scalar exit-pupil quadrature, common physical image grid across all wavelengths.
@@ -275,11 +293,12 @@ struct AnalysisCurve {
     std::vector<std::vector<double>> y;
 };
 struct RayFan {
-    // Values are image-plane deviations in micrometres from the primary chief ray.
+    // Deviations from the primary chief ray, in micrometres or arcminutes.
     // A blocked sample is NaN; curves must not bridge those gaps.
     AnalysisCurve tangential, sagittal;
     std::vector<double> wavelengths;
     Vec3 tangentialAxis, sagittalAxis, referenceImage;
+    bool angular = false;
 };
 RayFan rayFan(const SequentialSystem&, const Catalog&, Field, int samples = 61);
 AnalysisCurve longitudinalAberration(const SequentialSystem&, const Catalog&, int samples = 31);
@@ -313,7 +332,8 @@ struct OptimizationVariable {
     double lower = 0, upper = 1, step = .1;
 };
 enum class MeritKind { SpotRMS, EFL, BFL, ImageDistance, CentroidX, CentroidY, Throughput,
-    WavefrontRMS, MTFX, MTFY, Distortion, TotalTrack, EdgeThickness };
+    WavefrontRMS, MTFX, MTFY, Distortion, TotalTrack, EdgeThickness,
+    AngularRMS, AngularMagnificationX, AngularMagnificationY };
 struct MeritOperand {
     MeritKind kind = MeritKind::SpotRMS;
     int field = -1; // -1: weighted mean of squared residuals across all fields

@@ -44,7 +44,7 @@ static Vec3 readVector(QJsonValue v) {
             throw std::invalid_argument("Invalid vector component");
     return {a[0].toDouble(), a[1].toDouble(), a[2].toDouble()};
 }
-template <size_t N> static QJsonArray numbers(const std::array<double, N>& a) {
+static QJsonArray numbers(std::span<const double> a) {
     QJsonArray j;
     for (double v : a)
         j.append(v);
@@ -187,6 +187,7 @@ QByteArray serializeProject(const Project& p) {
     bool indexOffsets=false;
     bool polarized = false;
     bool materialData = false;
+    bool catalogDispersion = false;
     bool extended = p.system.fieldType == FieldType::RealImageHeight;
     if (p.optimization) for (const auto& variable : p.optimization->variables)
         extended |= int(variable.parameter) > int(VariableParameter::Defocus);
@@ -201,6 +202,11 @@ QByteArray serializeProject(const Project& p) {
         if (m.schottFormula) { row["schott"] = numbers(m.schott); extended = true; }
         if(m.indexOffset!=0){row["indexOffset"]=m.indexOffset;indexOffsets=true;}
         if (!m.data.empty()) { row["catalogData"] = writeMaterialData(m.data); materialData = true; }
+        if (m.dispersion) {
+            row["dispersion"] = QJsonObject{{"formula", m.dispersion->formula},
+                                            {"coefficients", numbers(m.dispersion->coefficients)}};
+            catalogDispersion = true;
+        }
         materials.append(row);
     }
     bool freeform=false, traceOptions=false;
@@ -318,6 +324,10 @@ QByteArray serializeProject(const Project& p) {
         traceOptions = true;
     }
     if (usesPhysicalStop(s)) seq["pupilDefinition"] = "physical-stop-diameter";
+    if (s.virtualImage) seq["virtualImage"] = true;
+    const bool storesAfocalMode = s.afocalImageSpace ||
+        p.workspace.value("zemaxImport").toObject().value("afocalImageSpace").toBool();
+    if (storesAfocalMode) seq["afocalImageSpace"] = s.afocalImageSpace;
     QJsonObject scene{{"name", QString::fromStdString(n.name)},
                       {"objects", objects},
                       {"sources", sources},
@@ -376,6 +386,11 @@ QByteArray serializeProject(const Project& p) {
         root["thermalStudy"] = writeThermalStudy(*p.thermalStudy);
     }
     if (materialData) root["version"] = 17;
+    if (catalogDispersion || s.virtualImage) root["version"] = 18;
+    if (storesAfocalMode || (p.optimization && std::any_of(p.optimization->operands.begin(),
+        p.optimization->operands.end(), [](const MeritOperand& operand) {
+            return int(operand.kind) >= int(MeritKind::AngularRMS);
+        }))) root["version"] = 19;
     return QJsonDocument(root).toJson(QJsonDocument::Indented);
 }
 Project deserializeProject(const QByteArray& bytes, bool validate) {
@@ -386,7 +401,7 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
     auto root = doc.object();
     const auto version = root["version"];
     if (root["format"] != "optical-cad" || !version.isDouble() ||
-        version.toDouble() != version.toInt() || version.toInt() < 1 || version.toInt() > 17)
+        version.toDouble() != version.toInt() || version.toInt() < 1 || version.toInt() > 19)
         throw std::invalid_argument("Unsupported project format / version");
     Project p;
     p.mode = int(integer(root, "mode", 1));
@@ -419,11 +434,49 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
             if (m.name == "AIR") throw std::invalid_argument("Встроенный AIR нельзя заменить записью каталога");
             m.data = readMaterialData(j["catalogData"], version.toInt());
         }
+        if (j.contains("dispersion")) {
+            if (version.toInt() < 18 || m.name == "AIR" || !j["dispersion"].isObject())
+                throw std::invalid_argument("Расширенная формула дисперсии требует формат 18");
+            const auto model = j["dispersion"].toObject();
+            const auto coefficients = model["coefficients"].toArray();
+            if (coefficients.isEmpty() || coefficients.size() > 10)
+                throw std::invalid_argument("Некорректный массив коэффициентов дисперсии");
+            CatalogDispersion dispersion{int(integer(model, "formula", 255)), {}};
+            for (const auto& v : coefficients) {
+                if (!v.isDouble()) throw std::invalid_argument("Некорректный коэффициент дисперсии");
+                dispersion.coefficients.push_back(v.toDouble());
+            }
+            m.dispersion = std::move(dispersion);
+        }
         if (m.name != "AIR")
             p.catalog.add(m);
     }
     auto seq = root["sequential"].toObject();
     auto& s = p.system;
+    if (seq.contains("virtualImage")) {
+        if (version.toInt() < 18 || !seq["virtualImage"].isBool())
+            throw std::invalid_argument("Виртуальное изображение требует формат 18");
+        s.virtualImage = seq["virtualImage"].toBool();
+    } else if (version.toInt() < 18) {
+        const auto import = p.workspace.value("zemaxImport").toObject();
+        s.virtualImage = import["virtualImage"].toBool() && !import["afocalImageSpace"].toBool();
+    }
+    if (seq.contains("afocalImageSpace")) {
+        if (version.toInt() < 19 || !seq["afocalImageSpace"].isBool())
+            throw std::invalid_argument("Афокальное пространство требует формат 19");
+        s.afocalImageSpace = seq["afocalImageSpace"].toBool();
+    } else if (version.toInt() < 19) {
+        auto imported = p.workspace.value("zemaxImport").toObject();
+        s.afocalImageSpace = imported.value("afocalImageSpace").toBool();
+        if (s.afocalImageSpace) {
+            QJsonArray warnings;
+            for (const auto& warning : imported.value("warnings").toArray())
+                if (!warning.toString().startsWith("Афокальное пространство Zemax: CAD показывает геометрию"))
+                    warnings.append(warning);
+            imported["warnings"] = warnings;
+            p.workspace["zemaxImport"] = imported;
+        }
+    }
     if (seq.contains("inputStokes")) s.inputStokes = readStokes(seq["inputStokes"], version.toInt());
     if (seq.contains("rayAiming") || seq.contains("signedMirrorSpacing")) {
         if (version.toInt() < 14 || (seq.contains("signedMirrorSpacing") && !seq["signedMirrorSpacing"].isBool()))
@@ -641,7 +694,9 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
             double field = number(o, "field");
             if (field < -1 || field > 49 || std::floor(field) != field)
                 throw std::invalid_argument("Invalid merit field");
-            plan.operands.push_back({MeritKind(integer(o, "kind", modern ? int(MeritKind::EdgeThickness) : 6)), int(field),
+            const int lastKind = version.toInt() >= 19 ? int(MeritKind::AngularMagnificationY) :
+                modern ? int(MeritKind::EdgeThickness) : int(MeritKind::Throughput);
+            plan.operands.push_back({MeritKind(integer(o, "kind", lastKind)), int(field),
                                      number(o, "target"), number(o, "scale"), number(o, "weight")});
             if(modern) {
                 auto& operand=plan.operands.back();operand.frequency=number(o,"frequency");

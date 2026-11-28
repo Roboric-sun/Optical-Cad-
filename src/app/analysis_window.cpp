@@ -99,9 +99,18 @@ AnalysisWindow::AnalysisWindow(View view, QWidget* parent)
     debounce_.setSingleShot(true);
     debounce_.setInterval(120);
     connect(&debounce_, &QTimer::timeout, this, [this] { start(); });
-    connect(&watcher_, &QFutureWatcher<std::shared_ptr<Results>>::finished, this, [this] {
+    connect(&watcher_, &QFutureWatcher<std::shared_ptr<Results>>::finished, this, [this, units, view] {
         if (!cancelled_->load()) {
             const auto data = watcher_.result();
+            const QSignalBlocker blocker(units);
+            if (data->angularSpots) {
+                if (units->count() == 2) units->addItem("угл. мин");
+                units->setCurrentIndex(2);
+            } else {
+                if (units->count() == 3) units->removeItem(2);
+                units->setCurrentIndex(plot_->spotInMillimeters ? 1 : 0);
+            }
+            units->setEnabled(view == View::Spot && !data->angularSpots);
             plot_->setData(data);
             status_->setText(data->error.isEmpty() ? data->geometryWarning : data->error);
         }
@@ -223,6 +232,8 @@ void AnalysisWindow::start() {
                 s.surfaces.resize(size_t(end));
                 s.defocus = 0;
                 s.imageTilt = {};
+                s.virtualImage = false;
+                s.afocalImageSpace = false;
                 project.workspace.remove("zemaxImport");
             }
             s.pupilGrid = grid;

@@ -5,6 +5,32 @@
 #include <numeric>
 
 namespace optics {
+namespace {
+std::optional<Vec3> exitAngles(const PreparedTrace& geometry, const RayTrace& path) {
+    if (path.status != TraceStatus::Complete) return {};
+    const Vec3 direction = geometry.frames.image.inverseRotate(path.exitDirection);
+    if (std::abs(direction.z) < 1e-10) return {};
+    return Vec3{std::atan(direction.x / direction.z), std::atan(direction.y / direction.z), 0};
+}
+}
+
+AngularScale angularScale(const SequentialSystem& source, const Catalog& catalog, Field field) {
+    const auto system = resolvedSystem(source, catalog);
+    const PreparedTrace geometry(system, catalog);
+    const double wavelength = system.wavelengths.at(system.primary).um;
+    const auto angles = angularField(system, catalog, field);
+    const auto chief = [&](double x, double y) {
+        const auto path = geometry.trace(geometry.aim({x, y, 1}, wavelength, 0, 0), false, SIZE_MAX, false);
+        const auto output = exitAngles(geometry, path);
+        if (!output) throw std::runtime_error("Главный луч не даёт выходного угла");
+        return *output;
+    };
+    constexpr double step = 1e-4;
+    const auto dx = (chief(angles.x + step, angles.y) - chief(angles.x - step, angles.y)) / (2 * step * deg);
+    const auto dy = (chief(angles.x, angles.y + step) - chief(angles.x, angles.y - step)) / (2 * step * deg);
+    return {chief(angles.x, angles.y), {dx.x, dy.x, dx.y, dy.y}};
+}
+
 RayFan rayFan(const SequentialSystem& sys, const Catalog& cat, Field field, int samples) {
     if (!sys.solves.empty()) return rayFan(resolvedSystem(sys, cat), cat, field, samples);
     if (samples < 3 || samples > 401 || !validField(sys, field))
@@ -17,12 +43,20 @@ RayFan rayFan(const SequentialSystem& sys, const Catalog& cat, Field field, int 
     Vec3 radial{tan(angles.x * deg), tan(angles.y * deg), 0};
     out.tangentialAxis = radial.norm() > 1e-12 ? radial.unit() : Vec3{0, 1, 0};
     out.sagittalAxis = {out.tangentialAxis.y, -out.tangentialAxis.x, 0};
-    if(hasCoordinates(sys)||usesAdvancedSurfaces(sys))throw std::invalid_argument("Ray fan локальных систем ещё не аттестован");
+    out.angular = sys.afocalImageSpace;
+    if(!out.angular && (hasCoordinates(sys)||usesAdvancedSurfaces(sys)))
+        throw std::invalid_argument("Ray fan локальных систем ещё не аттестован");
     const PreparedTrace geometry(sys,cat);
-    auto chief = geometry.trace(geometry.aim(angles, sys.wavelengths[sys.primary].um, 0, 0));
-    if (chief.status != TraceStatus::Complete)
-        throw std::runtime_error("Primary chief ray does not reach image");
-    out.referenceImage = chief.image;
+    const auto measure = [&](double wave, double px, double py) -> std::optional<Vec3> {
+        const auto path = geometry.trace(geometry.aim(angles, wave, px, py), !out.angular);
+        if (out.angular) return exitAngles(geometry, path);
+        if (path.status != TraceStatus::Complete) return {};
+        return path.image;
+    };
+    const auto chief = measure(sys.wavelengths[sys.primary].um, 0, 0);
+    if (!chief) throw std::runtime_error("Главный луч недоступен для расчёта аберраций");
+    out.referenceImage = *chief;
+    const double scale = out.angular ? arcminutesPerRadian : 1000;
     for (int i = 0; i < samples; ++i) {
         double pupil = 2. * i / (samples - 1) - 1;
         out.tangential.x.push_back(pupil);
@@ -35,9 +69,8 @@ RayFan rayFan(const SequentialSystem& sys, const Catalog& cat, Field field, int 
             auto& curve = plane ? out.sagittal : out.tangential;
             std::vector<double> values;
             for (double pupil : curve.x) {
-                auto result = geometry.trace(geometry.aim(angles, wave.um, pupil * axis.x, pupil * axis.y));
-                values.push_back(result.status == TraceStatus::Complete
-                                     ? (result.image - chief.image).dot(axis) * 1000
+                const auto result = measure(wave.um, pupil * axis.x, pupil * axis.y);
+                values.push_back(result ? (*result - *chief).dot(axis) * scale
                                      : std::numeric_limits<double>::quiet_NaN());
             }
             curve.y.push_back(std::move(values));
@@ -45,7 +78,8 @@ RayFan rayFan(const SequentialSystem& sys, const Catalog& cat, Field field, int 
     }
     return out;
 }
-static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid, size_t through = SIZE_MAX) {
+static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid, size_t through = SIZE_MAX,
+                         bool angularOutput = false) {
     const auto& sys=geometry.system;
     const auto& cat=geometry.catalog;
     if (grid == 0)
@@ -55,7 +89,11 @@ static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid, s
     const auto angles = angularField(sys,cat,field);
     const bool intermediate = through < sys.surfaces.size()-1;
     const auto traceSample = [&](Ray ray, bool aperture) {
-        auto path = geometry.trace(ray, !intermediate, through, aperture);
+        auto path = geometry.trace(ray, !intermediate && !angularOutput, through, aperture);
+        if (angularOutput && path.status == TraceStatus::Complete) {
+            if (const auto output = exitAngles(geometry, path)) path.image = path.imageLocal = *output;
+            else path.status = TraceStatus::Miss;
+        }
         if (intermediate && path.status == TraceStatus::Complete) {
             const auto& frame = geometry.frames.nominal.at(through+1);
             const double axialSlope = frame.inverseRotate(path.exitDirection).z;
@@ -122,40 +160,62 @@ Spot spot(const SequentialSystem& sys, const Catalog& cat, Field field, int grid
     return preparedSpot(PreparedTrace(sys,cat),field,grid);
 }
 
-std::vector<Spot> fieldSpots(const SequentialSystem& sys, const Catalog& cat,
-                            const std::function<bool()>& cancelled, size_t through) {
-    if (!sys.solves.empty()) return fieldSpots(resolvedSystem(sys,cat),cat,cancelled,through);
+Spot angularSpot(const SequentialSystem& sys, const Catalog& cat, Field field, int grid) {
+    if (!sys.solves.empty()) return angularSpot(resolvedSystem(sys, cat), cat, field, grid);
+    return preparedSpot(PreparedTrace(sys, cat), field, grid, SIZE_MAX, true);
+}
+
+static std::vector<Spot> preparedFields(const SequentialSystem& sys, const Catalog& cat,
+    const std::function<bool()>& cancelled, size_t through, bool angularOutput) {
+    if (!sys.solves.empty()) return preparedFields(resolvedSystem(sys, cat), cat, cancelled, through, angularOutput);
     const PreparedTrace geometry(sys,cat);
     std::vector<Spot> results;
     results.reserve(sys.fields.size());
     for (auto f : sys.fields) {
         if (cancelled()) return {};
-        results.push_back(preparedSpot(geometry,f,sys.pupilGrid,through));
+        results.push_back(preparedSpot(geometry, f, sys.pupilGrid, through, angularOutput));
     }
     return results;
 }
 
-static std::optional<WaveSample> waveSample(const PreparedTrace& geometry, Field f,
-                                            double px, double py, const Ray& chiefRay,
-                                            const RayTrace& chief, double referenceRadius) {
-    const auto& s=geometry.system;
-    double w = s.wavelengths[s.primary].um;
-    Ray ray = geometry.aim(f, w, px, py);
-    auto t = geometry.trace(ray);
+std::vector<Spot> fieldSpots(const SequentialSystem& sys, const Catalog& cat,
+                            const std::function<bool()>& cancelled, size_t through) {
+    return preparedFields(sys, cat, cancelled, through, false);
+}
+
+std::vector<Spot> fieldAngularSpots(const SequentialSystem& sys, const Catalog& cat,
+                                   const std::function<bool()>& cancelled) {
+    return preparedFields(sys, cat, cancelled, SIZE_MAX, true);
+}
+
+static std::optional<WaveSample> waveSample(const SequentialSystem& s, const Ray& ray, const RayTrace& t,
+    double px, double py, const Ray& chiefRay, const RayTrace& chief, double referenceRadius) {
     if (t.status != TraceStatus::Complete)
         return {};
-    Vec3 oc = t.exitPoint - chief.image;
-    double B = oc.dot(t.exitDirection), C = oc.norm2() - referenceRadius * referenceRadius,
-           disc = B * B - C;
-    if (disc < 0)
-        return {};
-    double r1 = -B - sqrt(disc), r2 = -B + sqrt(disc), dist = std::abs(r1) < std::abs(r2) ? r1 : r2;
-    // OPL is accumulated only to the last physical surface. Reference sphere
-    // through chief exit removes ideal convergence, preserving aberration.
+    double dist;
+    if (s.afocalImageSpace) {
+        const double cosine = t.exitDirection.dot(chief.exitDirection);
+        if (cosine <= 1e-8) return {};
+        dist = (chief.exitPoint - t.exitPoint).dot(chief.exitDirection) / cosine;
+    } else {
+        const Vec3 oc = t.exitPoint - chief.image;
+        const double b = oc.dot(t.exitDirection);
+        const double disc = b * b - (oc.norm2() - referenceRadius * referenceRadius);
+        if (disc < 0) return {};
+        const double r1 = -b - std::sqrt(disc), r2 = -b + std::sqrt(disc);
+        dist = std::abs(r1) < std::abs(r2) ? r1 : r2;
+    }
+    // Signed travel from each exit to the reference plane/sphere.
     double phase =
         s.objectDistance == 0 ? (ray.origin - chiefRay.origin).dot(chiefRay.direction) : 0;
     double opd = t.opl + t.index * dist + phase - chief.opl;
     return WaveSample{px, py, opd, t.power};
+}
+static std::optional<WaveSample> waveSample(const PreparedTrace& geometry, Field f,
+    double px, double py, const Ray& chiefRay, const RayTrace& chief, double referenceRadius) {
+    const auto& s = geometry.system;
+    const auto ray = geometry.aim(f, s.wavelengths[s.primary].um, px, py);
+    return waveSample(s, ray, geometry.trace(ray, !s.afocalImageSpace), px, py, chiefRay, chief, referenceRadius);
 }
 static void requireWaveOptics(const SequentialSystem& s) {
     if (s.inputStokes || std::any_of(s.surfaces.begin(), s.surfaces.end(),
@@ -175,11 +235,11 @@ Wavefront wavefront(const SequentialSystem& s, const Catalog& c, Field f, int gr
     const PreparedTrace geometry(s,c);
     f=angularField(s,c,f);
     auto cr = geometry.aim(f, out.wavelength, 0, 0);
-    auto chief = geometry.trace(cr);
+    auto chief = geometry.trace(cr, !s.afocalImageSpace);
     if (chief.status != TraceStatus::Complete)
-        throw std::runtime_error("Chief ray does not reach image");
+        throw std::runtime_error("Главный луч недоступен для опорного волнового фронта");
     double radius = (chief.exitPoint - chief.image).norm();
-    if (radius < 1e-6)
+    if (!s.afocalImageSpace && radius < 1e-6)
         throw std::runtime_error("Reference sphere has zero radius");
     double sum = 0, total = 0;
     for (int iy = 0; iy < grid; ++iy)
@@ -256,6 +316,15 @@ Diffraction diffraction(const SequentialSystem& s, const Catalog& c, Field f, in
     if (s.primary >= s.wavelengths.size()) throw std::invalid_argument("Primary wavelength does not exist");
     if (n < 32 || n > 256 || (n & (n - 1)))
         throw std::invalid_argument("FFT size must be power of 2, 32–256");
+    if (s.afocalImageSpace || s.virtualImage) {
+        auto mono = s;
+        const auto angles = angularField(s, c, f);
+        mono.fieldType = FieldType::Angle;
+        mono.fields = {angles};
+        mono.wavelengths = {s.wavelengths[s.primary]};
+        mono.primary = 0;
+        return polychromaticDiffraction(mono, c, angles, n, n / 2 + 1);
+    }
     Diffraction out;
     out.size = n;
     std::vector<Complex> pupil(n * n);
@@ -330,8 +399,11 @@ Diffraction polychromaticDiffraction(const SequentialSystem& sys, const Catalog&
     Field unvignetted = angular;
     unvignetted.vux = unvignetted.vlx = unvignetted.vuy = unvignetted.vly = 0;
     const PreparedTrace geometry(s,c);
-    const auto reference = geometry.trace(geometry.aim(unvignetted, s.wavelengths[s.primary].um, 0, 0));
+    const bool angularOutput = s.afocalImageSpace;
+    const auto reference = geometry.trace(geometry.aim(unvignetted, s.wavelengths[s.primary].um, 0, 0), !angularOutput);
     if (reference.status != TraceStatus::Complete) throw std::runtime_error("Primary chief ray blocked");
+    const Vec3 transverseX = transverseAxis(reference.exitDirection, {1, 0, 0});
+    const Vec3 transverseY = reference.exitDirection.cross(transverseX);
     struct Sample { double x, y, phase, amplitude; };
     struct Channel { double wavelength, radius, index, weight; Vec3 offset; std::vector<Sample> samples; };
     std::vector<Channel> channels;
@@ -356,42 +428,58 @@ Diffraction polychromaticDiffraction(const SequentialSystem& sys, const Catalog&
             }
             n = nn;
         }
-        if (std::abs(D) < 1e-8) throw std::invalid_argument("Exit pupil at infinity is unsupported");
-        const double pupilZ = s.vertices().back() - n * B / D;
         const auto chiefRay = geometry.aim(unvignetted, w, 0, 0);
-        const auto chief = geometry.trace(chiefRay);
+        const auto chief = geometry.trace(chiefRay, !angularOutput);
         if (chief.status != TraceStatus::Complete) throw std::runtime_error("Spectral chief ray blocked");
+        if (!angularOutput && std::abs(D) < 1e-8) throw std::invalid_argument("Exit pupil at infinity is unsupported");
+        const auto normal = angularOutput ? chief.exitDirection : Vec3{0, 0, 1};
+        const auto plane = angularOutput ? chief.exitPoint : Vec3{0, 0, s.vertices().back() - n * B / D};
         auto project = [&](const RayTrace& t) {
-            return t.exitPoint + t.exitDirection * ((pupilZ - t.exitPoint.z) / t.exitDirection.z);
+            return t.exitPoint + t.exitDirection * ((plane - t.exitPoint).dot(normal) / t.exitDirection.dot(normal));
         };
         const Vec3 centre = project(chief);
-        const double radius = (chief.image - centre).norm();
-        if (s.imageZ() <= pupilZ || radius < 1e-5) throw std::invalid_argument("Exit pupil must precede the real image");
-        Channel channel{w, radius, n, 0, chief.image - reference.image, {}};
+        const double radius = angularOutput ? 1. : (chief.image - centre).norm();
+        if (!angularOutput && (radius < 1e-5 || (!s.virtualImage && s.imageZ() <= plane.z) ||
+            (s.virtualImage && (!chief.backwardImageProjection || chief.image.z >= plane.z))))
+            throw std::invalid_argument("Положение зрачка несовместимо с опорной плоскостью изображения");
+        const double forward = chief.exitDirection.dot(reference.exitDirection);
+        if (angularOutput && forward < .985)
+            throw std::invalid_argument("Выходные оси длин волн разнесены более чем на 10°");
+        const Vec3 offset = angularOutput ?
+            Vec3{std::atan(chief.exitDirection.dot(transverseX) / forward),
+                 std::atan(chief.exitDirection.dot(transverseY) / forward), 0} :
+            chief.image - reference.image;
+        Channel channel{w, s.virtualImage ? -radius : radius, n, 0, offset, {}};
+        const double referenceRadius = s.virtualImage ? (chief.image - chief.exitPoint).norm() : radius;
+        const auto pupilCoordinate = [&](Vec3 pos) {
+            return angularOutput ? Vec3{pos.dot(transverseX), pos.dot(transverseY), 0} : pos;
+        };
         double extent = 0;
         auto mapping = [&](double x, double y) -> std::optional<Vec3> {
             const auto path = geometry.trace(geometry.aim(unvignetted, w, x, y), false, SIZE_MAX, false);
-            if (path.status != TraceStatus::Complete || std::abs(path.exitDirection.z) < .9) return {};
+            if (path.status != TraceStatus::Complete || path.exitDirection.dot(normal) < .9) return {};
             return project(path);
         };
         for (int iy = 0; iy < grid; ++iy) for (int ix = 0; ix < grid; ++ix) {
             const double x = -1 + ix * step, y = -1 + iy * step;
             if (!nominalPupil(angular, x, y)) continue;
             const auto ray = geometry.aim(unvignetted, w, x, y);
-            const auto path = geometry.trace(ray);
+            const auto path = geometry.trace(ray, !angularOutput);
             if (path.status != TraceStatus::Complete) continue;
+            if (angularOutput && path.exitDirection.dot(normal) < .985)
+                throw std::invalid_argument("Угловая дифракция требует слабо расходящегося выходного пучка");
             const auto ep = project(path);
             const auto dx = mapping(x + 1e-4, y), dy = mapping(x, y + 1e-4);
             if (!dx || !dy) throw std::runtime_error("Exit-pupil mapping failed");
-            const auto u = (*dx - ep) / 1e-4, v = (*dy - ep) / 1e-4;
+            const auto u = pupilCoordinate(*dx - ep) / 1e-4, v = pupilCoordinate(*dy - ep) / 1e-4;
             const double jacobian = u.x * v.y - u.y * v.x;
             if (!std::isfinite(jacobian) || jacobian <= 1e-10)
                 throw std::invalid_argument("Folded or singular exit pupil is unsupported");
-            const auto relative = ep - centre;
-            if (std::hypot(relative.x, relative.y) / radius > .25)
+            const auto relative = pupilCoordinate(ep - centre);
+            if (!angularOutput && std::hypot(relative.x, relative.y) / radius > .25)
                 throw std::invalid_argument("Exit-pupil scalar model requires pupil radius / image distance ≤ 0.25");
-            const auto wave = waveSample(geometry, unvignetted, x, y, chiefRay, chief, radius);
-            if (!wave) throw std::runtime_error("Reference sphere intersection failed");
+            const auto wave = waveSample(s, ray, path, x, y, chiefRay, chief, referenceRadius);
+            if (!wave) throw std::runtime_error("Луч не пересекает опорную плоскость или сферу");
             // Flux conservation: E_exit=sqrt(T/J); dA_exit=J dA_input.
             channel.samples.push_back({relative.x, relative.y, 2 * pi * wave->opd / (w * 1e-3),
                                        std::sqrt(wave->power * jacobian)});
@@ -404,7 +492,9 @@ Diffraction polychromaticDiffraction(const SequentialSystem& sys, const Catalog&
         pixel = std::min(pixel, w * radius / (4 * n * extent));
         channels.push_back(std::move(channel));
     }
-    Diffraction out; out.size = size; out.pixelUm = pixel; out.psf.assign(size * size, 0);
+    Diffraction out; out.size = size; out.psf.assign(size * size, 0);
+    if (angularOutput) out.pixelArcmin = pixel * 1e-3 * arcminutesPerRadian;
+    else out.pixelUm = pixel;
     double totalWeight = 0;
     for (const auto& channel : channels) {
         std::vector<double> image(size * size);
@@ -438,7 +528,7 @@ Diffraction polychromaticDiffraction(const SequentialSystem& sys, const Catalog&
     for (size_t i = 0; i < out.psf.size(); ++i) { out.psf[i] /= totalWeight; otf[i] = out.psf[i]; }
     fft2(otf, size);
     for (int i = 0; i <= size / 2; ++i) {
-        out.frequency.push_back(i / (size * pixel * 1e-3));
+        out.frequency.push_back(i / (size * (angularOutput ? out.pixelArcmin : pixel * 1e-3)));
         out.mtfX.push_back(std::abs(otf[i]) / std::abs(otf[0]));
         out.mtfY.push_back(std::abs(otf[i * size]) / std::abs(otf[0]));
     }
@@ -446,6 +536,11 @@ Diffraction polychromaticDiffraction(const SequentialSystem& sys, const Catalog&
 }
 OptimizationResult optimizeRadii(SequentialSystem& system, const Catalog& c, size_t iterations,
                                 std::function<bool(size_t, size_t, double)> progress) {
+    if (system.afocalImageSpace) {
+        auto plan = defaultOptimization(system, c);
+        plan.iterations = iterations;
+        return optimize(system, c, plan, std::move(progress));
+    }
     auto s = system;
     if (iterations == 0 || iterations > 1000) throw std::invalid_argument("Invalid iteration count");
     const double targetEfl = paraxial(s, c, s.wavelengths.at(s.primary).um).efl;

@@ -254,6 +254,10 @@ QByteArray exportGeopter(const Project& project, bool preserveNative) {
         throw std::invalid_argument("Geopter export without extension loses coatings and polarization");
     if (!preserveNative && project.thermalStudy)
         throw std::invalid_argument("Экспорт без расширения Optical CAD потеряет температурные конфигурации");
+    if (!preserveNative && s.virtualImage)
+        throw std::invalid_argument("Экспорт без расширения Optical CAD потеряет режим виртуального изображения");
+    if (!preserveNative && s.afocalImageSpace)
+        throw std::invalid_argument("Экспорт без расширения Optical CAD потеряет афокальный режим");
     if (s.fieldType == FieldType::RealImageHeight)
         throw std::invalid_argument("Geopter does not define real image-height fields");
     if(s.objectDistance>=1e7) throw std::invalid_argument("Geopter export: finite object distance conflicts with infinity convention");
@@ -286,10 +290,10 @@ QByteArray exportGeopter(const Project& project, bool preserveNative) {
             bool builtIn = false;
             try {
                 const auto& original = standard.get(a.material);
-                builtIn = original.b == glass.b && original.c == glass.c && original.nd == glass.nd && original.vd == glass.vd && original.schottFormula == glass.schottFormula && original.schott == glass.schott;
+                builtIn = !glass.dispersion && original.b == glass.b && original.c == glass.c && original.nd == glass.nd && original.vd == glass.vd && original.schottFormula == glass.schottFormula && original.schott == glass.schott;
             } catch (const std::exception&) {}
             if (!builtIn) {
-                if (glass.schottFormula || glass.b != std::array<double,3>{})
+                if (glass.dispersion || glass.schottFormula || glass.b != std::array<double,3>{})
                     throw std::invalid_argument("Geopter export: custom dispersive glass needs a shared catalog");
                 material = QString::number(glass.nd, 'g', 17) + ":" + QString::number(glass.vd, 'g', 17);
             }

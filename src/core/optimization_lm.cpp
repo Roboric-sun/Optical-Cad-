@@ -138,6 +138,9 @@ double radicalInverse(size_t index,size_t base) {
 } // namespace
 OptimizationResult optimize(SequentialSystem& system,const Catalog& c,const OptimizationPlan& p,
     std::function<bool(size_t,size_t,double)> progress) {
+    detail::validateMeritDomain(system, p, true);
+    if (system.virtualImage)
+        throw std::invalid_argument("Оптимизация виртуального изображения ещё не поддерживается");
     auto errors=p.validate(system);if(errors.empty())errors=system.validate(c);
     if(!errors.empty())throw std::invalid_argument(errors.front());
     for(const auto& v:p.variables) {

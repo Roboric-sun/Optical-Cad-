@@ -6326,6 +6326,7 @@
         ]
     },
     "sequential": {
+        "afocalImageSpace": true,
         "defocus": 0,
         "fields": [
             [
@@ -6462,7 +6463,7 @@
             ]
         ]
     },
-    "version": 1,
+    "version": 19,
     "workspace": {
         "sequentialViews": [
             0

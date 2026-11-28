@@ -33,6 +33,7 @@ Project afocalTelescopeProject() {
     a.material=c.material="N-BK7";a.name="Объектив, передняя";b.name="Объектив, задняя";
     c.name="Окуляр, передняя";d.name="Окуляр, задняя";
     p.system.surfaces={a,b,c,d};p.system.pupilDiameter=2;p.system.fields={{0,0,1},{0,.2,1}};
+    p.system.afocalImageSpace = true;
     p.system.wavelengths={{.5875618,1}};p.system.primary=0;p.workspace["sequentialViews"]=QJsonArray{0};return p;
 }
 

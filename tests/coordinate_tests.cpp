@@ -1,4 +1,5 @@
 #include "optics/model.hpp"
+#include <numeric>
 #include <stdexcept>
 using namespace optics;
 size_t coordinateChecks() {
@@ -78,5 +79,84 @@ size_t coordinateChecks() {
     rejects([&]{wavefront(folded,c,{},9);},"Unvalidated folded OPD explicitly rejects instead of returning a misleading result");
     rejects([&]{polychromaticDiffraction(folded,c,{},64,33);},"Unvalidated folded diffraction explicitly rejects");
     rejects([&]{autofocus(folded,c);},"Legacy global-Z autofocus rejects folded systems");
+
+    SequentialSystem collimated;
+    collimated.surfaces = {Surface{}};
+    collimated.pupilDiameter = 2;
+    collimated.wavelengths = {{.55, 1}};
+    collimated.primary = 0;
+    collimated.afocalImageSpace = true;
+    const Field oblique{.75, -1.5, 1};
+    const auto angular = angularSpot(collimated, c, oblique, 9);
+    check(!angular.traceFailed() && angular.samples.size() == 49, "Collimated output is traced through all pupil samples");
+    vec(angular.centroid, {.75 * deg, -1.5 * deg, 0}, 1e-14, "Output angular centroid matches an undeviated field");
+    near(angular.rms, 0, 1e-14, "A plane wave has no angular ray spread");
+    const auto scale = angularScale(collimated, c, oblique);
+    near(scale.matrix[0], 1, 1e-9, "Empty afocal system has unit X magnification");
+    near(scale.matrix[3], 1, 1e-9, "Empty afocal system has unit Y magnification");
+    near(scale.matrix[1], 0, 1e-9, "Empty afocal system has no cross-axis coupling");
+    near(wavefront(collimated, c, oblique, 17).rms, 0, 2e-13,
+         "Oblique plane wave agrees with its orthogonal OPD plane");
+    collimated.defocus = 500;
+    near(angularSpot(collimated, c, oblique, 9).rms, angular.rms, 1e-14,
+         "Output angles are independent of the final display plane");
+    near(wavefront(collimated, c, oblique, 17).rms, 0, 2e-13,
+         "Exit-reference OPD is independent of the final display plane");
+
+    const auto airy = polychromaticDiffraction(collimated, c, {}, 32, 33);
+    near(airy.pixelArcmin, .55e-3 * arcminutesPerRadian / 4, 1e-12, "Angular diffraction scale follows physical exit radius");
+    near(std::accumulate(airy.psf.begin(), airy.psf.end(), 0.), 1, 1e-12, "Angular diffraction has unit PSF energy");
+    near(airy.mtfX.front(), 1, 1e-12, "Angular MTF is normalized at zero frequency");
+    near(airy.frequency[1], 1 / (32 * airy.pixelArcmin), 1e-12, "Angular MTF is in cycles per arcminute");
+    double amplitude = 0;
+    int pupilSamples = 0;
+    for (int y = -16; y <= 16; ++y)
+        for (int x = -16; x <= 16; ++x)
+            if (x*x + y*y <= 256) {
+                amplitude += std::cos(pi * x / 16);
+                ++pupilSamples;
+            }
+    near(airy.psf[16 * 32 + 18] / airy.psf[16 * 32 + 16], std::pow(amplitude / pupilSamples, 2), 1e-11,
+         "Angular PSF cut matches independent circular-pupil Fourier sum");
+
+    auto virtualPoint = collimated;
+    virtualPoint.afocalImageSpace = false;
+    virtualPoint.virtualImage = true;
+    virtualPoint.objectDistance = 50;
+    virtualPoint.defocus = -50 - virtualPoint.surfaces.back().thickness;
+    near(spot(virtualPoint, c, {}, 9).rms, 0, 1e-12, "Diverging rays project onto their virtual point");
+    near(wavefront(virtualPoint, c, {}, 17).rms, 0, 1e-12,
+         "A spherical diverging wave has zero OPD at its virtual conjugate");
+    const auto virtualPsf = polychromaticDiffraction(virtualPoint, c, {}, 32, 33);
+    near(virtualPsf.pixelUm, 50 * .55 / 4, 1e-11, "Virtual PSF scale uses the conjugate distance magnitude");
+    near(std::accumulate(virtualPsf.psf.begin(), virtualPsf.psf.end(), 0.), 1, 1e-12, "Virtual PSF is normalized");
+
+    auto telescope = collimated;
+    telescope.defocus = 0;
+    telescope.surfaces.resize(2);
+    telescope.surfaces[0].idealFocalLength = 100;
+    telescope.surfaces[1].idealFocalLength = 50;
+    telescope.surfaces[0].thickness = 153;
+    telescope.fields = {{0, 0, 1}};
+    OptimizationPlan angularPlan;
+    angularPlan.variables = {{VariableParameter::Thickness, 0, 145, 155, .5}};
+    angularPlan.operands = {{MeritKind::AngularRMS, 0, 0, 1, 1},
+                            {MeritKind::AngularMagnificationX, 0, -2, .01, 1},
+                            {MeritKind::AngularMagnificationY, 0, -2, .01, 1}};
+    const auto result = optimize(telescope, c, angularPlan);
+    check(result.after < result.before * 1e-4, "Angular optimization restores a detuned telescope");
+    near(telescope.surfaces[0].thickness, 150, 1e-6, "Optimized gap matches sum of ideal focal lengths");
+    near(angularScale(telescope, c, {}).matrix[0], -2, 1e-9, "Angular magnification follows ideal focal ratio");
+    telescope.surfaces[0].thickness = 153;
+    angularPlan.algorithm = OptimizationAlgorithm::LevenbergMarquardt;
+    const auto dls = optimize(telescope, c, angularPlan);
+    check(dls.after < dls.before * 1e-4, "DLS supports angular residuals");
+    near(telescope.surfaces[0].thickness, 150, 1e-6, "DLS independently restores the angular optimum");
+    auto invalidPlan = angularPlan;
+    invalidPlan.variables = {{VariableParameter::Defocus, 0, -5, 5, .5}};
+    rejects([&] { optimize(telescope, c, invalidPlan); }, "An arbitrary image plane cannot improve angular merit");
+    invalidPlan = angularPlan;
+    invalidPlan.operands.front().kind = MeritKind::SpotRMS;
+    rejects([&] { optimize(telescope, c, invalidPlan); }, "Focal merit is not accepted for angular output");
     return count;
 }

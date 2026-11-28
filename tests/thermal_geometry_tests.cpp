@@ -93,5 +93,50 @@ size_t thermalGeometryChecks() {
     catch (const std::invalid_argument&) { rejected = true; }
     check(rejected && cancelled.surfaces[0].radius == nominal.surfaces[0].radius,
           "Baseline outside the EFL envelope is rejected transactionally");
+
+    auto spotSystem = nominal;
+    spotSystem.defocus += 2;
+    spotSystem.fields = {{0, 0, 1}, {1, 3, 3}};
+    spotSystem.wavelengths[0].weight = 4;
+    auto spotStudy = ThermalStudy::demo();
+    spotStudy.states = {{"Reference", {}, 2}, {"Warm", {50, 97}, 1}};
+    spotStudy.minimumMotionUmPerK = -20;
+    spotStudy.maximumMotionUmPerK = 20;
+    auto spotPlan = focusPlan;
+    spotPlan.variables = {{VariableParameter::Defocus, 0, -3, 3, .25}};
+    spotPlan.iterations = 25;
+    spotPlan.fitSensorMotion = true;
+    spotPlan.objective = ThermalGeometryObjective::SpotRms;
+    const auto startingSpotSystem = spotSystem;
+    const auto spotResult = optimizeThermalGeometry(spotSystem, catalog, spotStudy, spotPlan);
+    check(spotResult.fieldSamples.size() == 4, "Thermal spot report covers every field and temperature state");
+    check(spotResult.after.rmsSpotUm && spotResult.before.rmsSpotUm &&
+          *spotResult.after.rmsSpotUm < .5 * *spotResult.before.rmsSpotUm,
+          "Thermal optimization improves a defocused polychromatic image");
+    double spotSquare = 0, spotWeight = 0;
+    for (const auto& field : spotResult.fieldSamples) {
+        const auto& input = startingSpotSystem.fields[field.field];
+        if (field.state == 0) {
+            const auto expected = spot(startingSpotSystem, catalog, input, spotPlan.pupilGrid);
+            close(field.beforeRmsUm, 1000 * expected.rms, 1e-8,
+                  "Thermal spot at reference equals ordinary polychromatic spot");
+        }
+        check(field.beforeSurvival >= spotPlan.minimumSurvival && field.afterSurvival >= spotPlan.minimumSurvival,
+              "Every field meets its geometric survival guard");
+        const double weight = input.weight * spotStudy.states[field.state].weight;
+        spotSquare += weight * field.afterRmsUm * field.afterRmsUm;
+        spotWeight += weight;
+    }
+    close(*spotResult.after.rmsSpotUm, std::sqrt(spotSquare / spotWeight), 1e-10,
+          "Thermal spot objective uses both field and state weights");
+    check(spotStudy.sensorMotionUmPerK >= -20 && spotStudy.sensorMotionUmPerK <= 20,
+          "Spot-based sensor fitting honors motion bounds");
+    auto cancelledSpot = startingSpotSystem;
+    auto cancelledSpotStudy = spotStudy;
+    const auto spotCancelled = optimizeThermalGeometry(cancelledSpot, catalog, cancelledSpotStudy, spotPlan,
+        [](size_t, size_t, double) { return false; });
+    check(spotCancelled.search.cancelled && cancelledSpot.defocus == startingSpotSystem.defocus &&
+          cancelledSpotStudy.sensorMotionUmPerK == spotStudy.sensorMotionUmPerK,
+          "Cancellation is honored during initial spot tracing");
     return count;
 }

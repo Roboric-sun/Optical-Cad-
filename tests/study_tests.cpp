@@ -44,6 +44,39 @@ size_t studyChecks(){
  auto linkedPlan=plan;linkedPlan.operands={{{DesignParameter::Radius,1},0,1,ToleranceDistribution::Uniform}};ToleranceSample error;error.deltas={1};auto realization=toleranceRealization(linked,{},linkedPlan,error,false);near(realization.system.surfaces[1].radius,-49,1e-12,"Manufacturing deviation survives pickup by acting on resolved geometry");check(realization.system.solves.empty(),"Manufactured realization contains no nominal solve that could erase error");
  plan.operands[0].mean=0;plan.samples=20;calls=0;auto interrupted=runTolerances(base,{},quality,plan,[&](size_t,size_t,double){return ++calls<8;});check(interrupted.cancelled,"Monte Carlo can be cancelled inside its work");
 
+ OpticalDesign telescope{SequentialSystem{}, Catalog{}};
+ telescope.system.afocalImageSpace = true;
+ telescope.system.fields = {{0,0,1}};
+ telescope.system.pupilDiameter = 2;
+ telescope.system.surfaces = {Surface{}, Surface{}};
+ telescope.system.surfaces[0].idealFocalLength = 100;
+ telescope.system.surfaces[0].thickness = 150;
+ telescope.system.surfaces[1].idealFocalLength = 50;
+ OptimizationPlan angularQuality;
+ angularQuality.variables = {{VariableParameter::Thickness,0,145,155,.5}};
+ angularQuality.operands = {{MeritKind::AngularRMS,0,0,1,1}};
+ auto commonTelescope = telescope;
+ commonTelescope.system.surfaces[0].thickness = 153;
+ std::vector<Configuration> angularStates{{"Axis",1,{},{}},
+     {"Off axis",2,{{{DesignParameter::FieldY,0},.2}}, {}}};
+ const auto angularJoint = optimizeConfigurations(commonTelescope, angularStates, angularQuality);
+ check(angularJoint.after < angularJoint.before * .001, "Shared angular configuration merit improves across the fields");
+ near(commonTelescope.system.surfaces[0].thickness, 150, 1e-6,
+      "Angular configuration search recovers the physical gap");
+ TolerancePlan angularTolerance;
+ angularTolerance.samples = 8;
+ angularTolerance.limit = 1e-5;
+ angularTolerance.operands = {{{DesignParameter::Thickness,0},0,1,ToleranceDistribution::Uniform}};
+ angularTolerance.compensators = {{{DesignParameter::Thickness,0},-2,2,.25}};
+ const auto angularReport = runTolerances(telescope,{},angularQuality,angularTolerance);
+ check(angularReport.before.accepted == 0 && angularReport.after.accepted == angularTolerance.samples,
+       "Angular yield counts a perturbed pupil and its mechanical compensation");
+ for (const auto& sample : angularReport.samples)
+     near(sample.corrections[0], -1, 1e-7, "Angular compensator restores the independently known lens separation");
+ angularTolerance.compensators = {{{DesignParameter::Defocus,0},-2,2,.25}};
+ rejects([&]{runTolerances(telescope,{},angularQuality,angularTolerance);},
+         "Angular tolerances reject display-plane compensation");
+
  for (int term : {0,3}) for (double a : {.001,1e-12,1e-18})
      for (double dx : {0.,.01,.001,.0001,1e-5,1e-6,1e-7,1e-8,1e-9,1e-10,1e-12,1e-16}) {
          Surface s; s.profile=SurfaceProfile::XYPolynomial; s.xySag[term]=a;

@@ -108,6 +108,10 @@ class Project:
     def first_order(self, *, step=1e-5):
         return self._request("first_order", step=step)
 
+    def angular_scale(self, *, field=0):
+        """Return the primary chief direction and its angular magnification matrix."""
+        return self._request("angular_scale", field=field)
+
     def optimize(self):
         return self._request("optimize")
 
@@ -179,15 +183,20 @@ class Project:
         return self._request("fit_thermal_compensation", **options)
 
     def optimize_thermal_geometry(self, *, variables=None, efl_tolerance_mm=None, iterations=None,
-                                  fit_sensor_motion=True, apply=True):
-        """Reduce paraxial focus error across thermal states with bounded nominal geometry."""
-        options = {"fit_sensor_motion": fit_sensor_motion, "apply": apply}
+                                  fit_sensor_motion=True, apply=True, objective="paraxial_focus",
+                                  pupil_grid=None, minimum_survival=None):
+        """Optimize paraxial focus or polychromatic spot RMS across thermal states."""
+        options = {"fit_sensor_motion": fit_sensor_motion, "apply": apply, "objective": objective}
         if variables is not None:
             options["variables"] = list(variables)
         if efl_tolerance_mm is not None:
             options["efl_tolerance_mm"] = efl_tolerance_mm
         if iterations is not None:
             options["iterations"] = iterations
+        if pupil_grid is not None:
+            options["pupil_grid"] = pupil_grid
+        if minimum_survival is not None:
+            options["minimum_survival"] = minimum_survival
         return self._request("optimize_thermal_geometry", **options)
 
     def save(self, path):

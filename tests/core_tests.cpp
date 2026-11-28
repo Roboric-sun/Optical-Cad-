@@ -182,7 +182,7 @@ int main() {
                       "1.01046945 103.560653\n");
         check(cat.materials.size() == agfBefore + 1, "AGF import");
         try {
-            cat.importAGF("NM BAD 7 0 1.5 60\nCD 1 2 3 4 5 6\n");
+            cat.importAGF("NM BAD 99 0 1.5 60\nCD 1 2 3 4 5 6\n");
             check(false, "Unsupported AGF rejected");
         } catch (const std::invalid_argument&) {
         }

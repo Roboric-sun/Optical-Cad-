@@ -8,7 +8,7 @@ import tempfile
 
 binary, root = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 sys.path.insert(0, str(root / 'scripts'))
-from opticalcad import Project, OpticalCADError
+from opticalcad import Project
 
 def prescription(path):
     rows = []
@@ -86,13 +86,39 @@ with tempfile.TemporaryDirectory(prefix='zemax-files-') as temporary:
         reopened = Project.load(native, executable=binary)
         assert reopened.data == p.data
         analysis = reopened.analyze(pupil_grid=5)
-        assert analysis['analysis_warning'] and analysis['fields'] == []
-        try:
-            reopened.diffraction(size=32)
-        except OpticalCADError as error:
-            assert 'Zemax' in str(error)
+        if metadata['afocalImageSpace']:
+            assert analysis['image_projection'] == 'afocal' and p.data['version'] == 19
+            assert len(analysis['fields']) == len(s['fields'])
+            assert all(f['rms_arcmin'] > 0 and 'rms_mm' not in f for f in analysis['fields'])
+            assert 3.9 < reopened.angular_scale()['matrix'][0][0] < 4.1
+            # Legacy contracts reported no fields; verify the new statistic with direct exit-ray samples.
+            mono = Project(p.data, executable=binary)
+            mono.system['wavelengths'] = [s['wavelengths'][s['primary']]]
+            mono.system['primary'] = 0
+            rays = mono._request('trace_rays', field=1, pupil_grid=9, respect_apertures=True)['rays']
+            samples = [(math.degrees(math.atan(d[0]/d[2]))*60,
+                        math.degrees(math.atan(d[1]/d[2]))*60, ray['power'])
+                       for ray in rays if ray['complete'] for d in [ray['exit_direction_local']]]
+            power = sum(w for _, _, w in samples)
+            cx, cy = sum(x*w for x, _, w in samples)/power, sum(y*w for _, y, w in samples)/power
+            rms = math.sqrt(sum(w*((x-cx)**2 + (y-cy)**2) for x,y,w in samples)/power)
+            angular = mono.analyze(pupil_grid=9)['fields'][1]
+            close(angular['rms_arcmin'], rms)
+            close(angular['centroid_arcmin'][0], cx)
+            close(angular['centroid_arcmin'][1], cy)
         else:
-            raise AssertionError('Unsupported Zemax image analysis returned a result')
+            assert analysis['image_projection'] == 'virtual'
+            assert len(analysis['fields']) == len(s['fields'])
+            assert analysis['fields'][0]['spot_status'] == 'ok'
+            assert analysis['fields'][0]['rms_mm'] > 0
+        assert 0 <= analysis['fields'][0]['opd_rms_mm'] < .01
+        wave = reopened.wavefront(pupil_grid=17)
+        assert wave['samples'] and 0 <= wave['rms_mm'] < .01
+        diffraction = reopened.diffraction(size=32)
+        close(sum(diffraction['psf']), 1)
+        close(diffraction['mtf_x'][0], 1)
+        suffix = 'arcmin' if metadata['afocalImageSpace'] else 'um'
+        assert diffraction[f'pixel_{suffix}'] > 0 and len(diffraction['psf']) == 32**2
         # Real rays are traced through the physical elements independently of
         # an afocal or virtual image interpretation. Check each chief ray.
         traced = p._request('trace_rays', field=0, pupils=[[0, 0], [0, 1]])['rays']
@@ -101,13 +127,20 @@ with tempfile.TemporaryDirectory(prefix='zemax-files-') as temporary:
             assert all(math.isfinite(value) for value in ray['exit_direction'])
         if metadata['floatByStop']:
             close(traced[1]['exit_point_mm'][1], 2.5)
-            assert not traced[1]['complete']  # physical trace succeeded, virtual projection intentionally unavailable
+            for ray in traced:
+                assert ray['complete'] and ray['backward_image_projection']
+                exit_point, direction = ray['exit_point_mm'], ray['exit_direction']
+                travel = (analysis['image_z_mm'] - exit_point[2]) / direction[2]
+                assert travel < 0
+                for actual, origin, slope in zip(ray['image_mm'], exit_point, direction):
+                    close(actual, origin + travel*slope)
         assert hashlib.sha256(source.read_bytes()).hexdigest() == original_hash
         report.append({'source': name, 'sha256': original_hash,
             'surfaces_checked': len(numbers), 'stop_zemax': numbers[s['stop']],
             'pupil_diameter_native_mm': s['pupilDiameter'], 'object_distance_mm': s['objectDistance'],
             'image_z_native_mm': analysis['image_z_mm'], 'efl_mm': analysis.get('efl_mm'),
             'prescription_check': 'passed', 'native_roundtrip': 'passed', 'physical_ray_trace': 'passed',
-            'warnings': metadata['warnings'], 'analysis_warning': analysis['analysis_warning']})
+            'warnings': metadata['warnings'], 'projection': analysis['image_projection'],
+            'opd_rms_mm': wave['rms_mm']})
     (output / 'verification.json').write_text(json.dumps(report, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
-print('Two real Zemax 13 files: all mapped surfaces, STOP, materials, FLOA, native roundtrip and analysis limitations passed')
+print('Two real Zemax 13 files: prescriptions, native roundtrip, angular/virtual spots and scalar wave optics passed')

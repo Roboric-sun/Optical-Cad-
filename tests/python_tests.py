@@ -1,6 +1,7 @@
 """Integration through a real batch subprocess and the shipped Python client."""
 import hashlib
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -270,3 +271,54 @@ with tempfile.TemporaryDirectory() as location:
         pass
     assert json.dumps(p.data, sort_keys=True) == previous
 print("Shared thermal geometry, EFL bounds, preview and native persistence passed")
+
+with tempfile.TemporaryDirectory() as location:
+    p = Project.load(root / "examples/singlet.optcad", executable=binary)
+    p.system["defocus"] += 2
+    preview = p.optimize_thermal_geometry(
+        variables=[{"parameter": "defocus", "lower": -3, "upper": 3, "step": .25}],
+        objective="spot_rms", pupil_grid=9, minimum_survival=.85, iterations=16, apply=False)
+    assert preview["objective"] == "spot_rms" and len(preview["fields"]) == 9
+    assert preview["after"]["rms_spot_um"] < preview["before"]["rms_spot_um"]
+    assert all(row["after_survival"] >= .85 for row in preview["fields"])
+    assert "thermalStudy" not in p.data
+
+    agf = Path(location) / "extended.agf"
+    agf.write_text("NM TEST_EXTENDED3 13 0 1.5 60\nCD 2.25 .002 .03 .001 0 0 0 0 0\nLD .4 .8\n",
+                   encoding="ascii")
+    p.import_agf(agf)
+    assert p.data["version"] == 18
+    p.system["surfaces"][0]["material"] = "TEST_EXTENDED3"
+    saved = Path(location) / "dispersion.optcad"
+    p.save(saved)
+    reopened = Project.load(saved, executable=binary)
+    assert reopened.data == p.data
+    q = p.system["wavelengths"][p.system["primary"]][0] ** 2
+    expected = math.sqrt(2.25 + .002*q + .03*q*q + .001/q)
+    assert abs(reopened.analyze(pupil_grid=5)["refractive_indices"]["TEST_EXTENDED3"] - expected) < 1e-12
+print("Polychromatic thermal objective and extended dispersion round-trip passed")
+
+with tempfile.TemporaryDirectory() as location:
+    telescope = Project.load(root / "examples/afocal_telescope.optcad", executable=binary)
+    telescope.data["version"] = 19
+    telescope.system["afocalImageSpace"] = True
+    telescope.system["surfaces"][1]["thickness"] += 2
+    telescope.data["optimization"] = {
+        "variables": [{"parameter": 1, "surface": 1, "lower": 130, "upper": 160, "step": .25}],
+        "operands": [
+            {"kind": k, "field": 0, "target": target, "scale": scale, "weight": 1,
+             "frequency": 50, "surface": 0, "height": 1}
+            for k, target, scale in ((13, 0, 1), (14, -2, .02), (15, -2, .02))
+        ],
+        "iterations": 35, "pupilGrid": 9, "minimumThroughput": .85,
+        "refocus": False, "algorithm": 0, "starts": 1, "allFieldsFocus": False,
+    }
+    before = telescope.analyze(pupil_grid=9)
+    fit = telescope.optimize()
+    after = telescope.analyze(pupil_grid=9)
+    assert fit["after"] < fit["before"] and after["fields"][0]["rms_arcmin"] < before["fields"][0]["rms_arcmin"]
+    assert abs(telescope.angular_scale()["matrix"][1][1] + 2) < .005
+    saved = Path(location) / "angular.optcad"
+    telescope.save(saved)
+    assert Project.load(saved, executable=binary).data == telescope.data
+print("Angular optimization, output units, and format 19 round-trip passed")

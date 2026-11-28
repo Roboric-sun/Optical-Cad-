@@ -24,7 +24,8 @@ QString parameterName(VariableParameter p) {
 QString meritName(MeritKind k) {
     const QStringList names{"RMS пятна, мм", "EFL, мм", "BFL, мм", "Изображение Z, мм",
                             "Центр X, мм", "Центр Y, мм", "Пропускание, 0…1", "RMS OPD всех волн, мм", "MTF X, 0…1", "MTF Y, 0…1",
-                            "Дисторсия, %", "Длина до последней поверхности, мм", "Толщина края, мм"};
+                            "Дисторсия, %", "Длина до последней поверхности, мм", "Толщина края, мм",
+                            "Угловой RMS, угл. мин", "Угловое увеличение X", "Угловое увеличение Y"};
     return names.value(int(k));
 }
 static void cell(QTableWidget* table, int row, int col, double value, bool editable = true) {
@@ -51,6 +52,9 @@ OptimizationEditor::OptimizationEditor(const Project& project, QWidget* parent)
         "Для «Всех полей» квадраты отклонений усредняются с весами полей. "
         "RMS и центры учитывают все длины волн и их веса; OPD — отдельные невязки волн. "
         "MTF — полихроматическая, частота в циклах/мм, сетка зрачка 33. Для края задайте поверхность и высоту в мм.");
+    if (project.system.afocalImageSpace)
+        explanation->setText("Для афокального пучка задайте угловой RMS в угловых минутах и увеличение X/Y на первичной волне. "
+            "Цель для увеличения может быть отрицательной. Диапазон и вес каждого критерия задаются отдельно.");
     explanation->setWordWrap(true);
     layout->addWidget(explanation);
     auto* tabs = new QTabWidget;
@@ -102,7 +106,9 @@ OptimizationEditor::OptimizationEditor(const Project& project, QWidget* parent)
             appendVariable({VariableParameter::Thickness, 0, 0, 100, .25});
     });
     connect(addOperand, &QPushButton::clicked, this, [this] {
-        if (operands_->rowCount() < 64) appendOperand({MeritKind::SpotRMS, -1, 0, .01, 1});
+        if (operands_->rowCount() < 64)
+            appendOperand(project_.system.afocalImageSpace ? MeritOperand{MeritKind::AngularRMS, -1, 0, 1, 1}
+                                                           : MeritOperand{MeritKind::SpotRMS, -1, 0, .01, 1});
     });
     auto p = project.optimization.value_or(defaultOptimization(project.system, project.catalog));
     for (auto v : p.variables) appendVariable(v);
@@ -234,7 +240,7 @@ void OptimizationEditor::appendOperand(MeritOperand o) {
     int row = operands_->rowCount();
     operands_->insertRow(row);
     auto* kind = new QComboBox;
-    for (int i = 0; i <= int(MeritKind::EdgeThickness); ++i) {
+    for (int i = 0; i <= int(MeritKind::AngularMagnificationY); ++i) {
         kind->addItem(MeritKind(i)==MeritKind::TotalTrack ? "Длина системы, мм" : meritName(MeritKind(i)));
         kind->setItemData(i, meritName(MeritKind(i)), Qt::ToolTipRole);
     }

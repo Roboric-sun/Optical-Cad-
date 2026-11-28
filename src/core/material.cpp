@@ -4,6 +4,67 @@
 #include <sstream>
 
 namespace optics {
+namespace {
+size_t coefficientCount(int formula) {
+    constexpr std::array<size_t, 14> counts{0, 6, 6, 6, 5, 3, 8, 4, 4, 5, 8, 10, 8, 9};
+    if (formula < 1 || size_t(formula) >= counts.size())
+        throw std::invalid_argument("Неподдерживаемая формула дисперсии AGF " + std::to_string(formula));
+    return counts[formula];
+}
+
+double catalogIndex(const CatalogDispersion& dispersion, double w) {
+    const auto& c = dispersion.coefficients;
+    const int formula = dispersion.formula;
+    if (formula < 3 || c.size() != coefficientCount(formula))
+        throw std::invalid_argument("Неверное число коэффициентов дисперсии AGF");
+    const double q = w * w;
+    const auto fraction = [](double numerator, double denominator) {
+        if (numerator == 0) return 0.;
+        if (std::abs(denominator) < 1e-12) throw std::invalid_argument("Полюс дисперсии AGF");
+        return numerator / denominator;
+    };
+    if (formula == 3) {
+        const double l = fraction(1, q - .028);
+        return c[0] + l * (c[1] + l * c[2]) + q * (c[3] + q * (c[4] + q * c[5]));
+    }
+    if (formula == 5) return c[0] + c[1] / w + c[2] / std::pow(w, 3.5);
+    double n2 = 0;
+    switch (formula) {
+    case 4:
+        n2 = 1 + c[0] + fraction(c[1] * q, q - c[2] * c[2]) + fraction(c[3], q - c[4] * c[4]);
+        break;
+    case 6:
+    case 11:
+        n2 = 1;
+        for (size_t i = 0; i < c.size(); i += 2) n2 += fraction(c[i] * q, q - c[i + 1]);
+        break;
+    case 7:
+    case 8:
+        n2 = c[0] + fraction(c[1] * (formula == 8 ? q : 1), q - c[2]) - c[3] * q;
+        break;
+    case 9:
+        n2 = c[0] + fraction(c[1] * q, q - c[2]) + fraction(c[3] * q, q - c[4]);
+        break;
+    case 10:
+    case 12:
+    case 13: {
+        n2 = c[0] + c[1] * q;
+        const size_t firstInverse = formula == 13 ? 3 : 2;
+        const size_t endInverse = formula == 12 ? 6 : c.size();
+        double power = 1 / q;
+        for (size_t i = firstInverse; i < endInverse; ++i) {
+            n2 += c[i] * power;
+            power /= q;
+        }
+        if (formula == 12) n2 += q * q * (c[6] + q * c[7]);
+        if (formula == 13) n2 += q * q * c[2];
+        break;
+    }
+    }
+    return std::sqrt(n2);
+}
+}
+
 double Material::index(double w) const {
     auto shifted=[&](double n){n+=indexOffset;if(!std::isfinite(n)||n<=0)throw std::invalid_argument("Invalid index offset");return n;};
     if (!std::isfinite(w) || w < 0.2 || w > 5)
@@ -12,6 +73,7 @@ double Material::index(double w) const {
         throw std::invalid_argument("Wavelength outside catalog range: " + name);
     if (name == "AIR")
         return shifted(1);
+    if (dispersion) return shifted(catalogIndex(*dispersion, w));
     if (schottFormula) {
         const double q = w * w;
         double n2 = schott[0] + schott[1] * q, power = 1 / q;
@@ -93,6 +155,12 @@ void Catalog::add(Material m) {
             throw std::invalid_argument("Invalid Sellmeier coefficient");
     for (double x : m.schott)
         if (!std::isfinite(x)) throw std::invalid_argument("Invalid Schott coefficient");
+    if (m.dispersion) {
+        if (m.schottFormula || m.b != std::array<double, 3>{} || m.c != std::array<double, 3>{})
+            throw std::invalid_argument("Для материала задано несколько формул дисперсии");
+        for (double x : m.dispersion->coefficients)
+            if (!std::isfinite(x)) throw std::invalid_argument("Некорректный коэффициент дисперсии AGF");
+    }
     const auto& data = m.data;
     if (data.origin.source.size() > 1024 ||
         (!data.origin.sha256.empty() && (data.origin.sha256.size() != 64 ||
@@ -166,7 +234,12 @@ void Catalog::importAGF(const std::string& text, const MaterialOrigin& origin) {
             } else if (formula == 2) {
                 if (!(row >> m.b[0] >> m.c[0] >> m.b[1] >> m.c[1] >> m.b[2] >> m.c[2]))
                     throw std::invalid_argument("Invalid AGF CD record");
-            } else throw std::invalid_argument("Supported AGF formulas: Schott 1, Sellmeier 2");
+            } else {
+                CatalogDispersion dispersion{formula, std::vector<double>(coefficientCount(formula))};
+                for (auto& coefficient : dispersion.coefficients)
+                    if (!(row >> coefficient)) throw std::invalid_argument("Некорректная строка AGF CD: " + m.name);
+                m.dispersion = std::move(dispersion);
+            }
             coefficients = true;
         } else if (tag == "LD" && pending) {
             if (!(row >> m.minWavelength >> m.maxWavelength))

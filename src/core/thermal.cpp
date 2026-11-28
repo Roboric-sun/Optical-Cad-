@@ -2,6 +2,7 @@
 #include "optimization_internal.hpp"
 #include <limits>
 #include <map>
+#include <numeric>
 
 namespace optics {
 namespace {
@@ -30,7 +31,7 @@ std::optional<ThermalGlassProperties> materialThermalProperties(const Material& 
         return std::nullopt;
     }
     const auto* glass = material.name == "N-BK7" ? &bk7 : material.name == "N-F2" ? &nf2 : nullptr;
-    if (glass && !material.schottFormula && material.b == glass->dispersionB &&
+    if (glass && !material.dispersion && !material.schottFormula && material.b == glass->dispersionB &&
         material.c == glass->dispersionC && material.indexOffset == 0) return glass->properties;
     return std::nullopt;
 }
@@ -77,11 +78,14 @@ void checkAirGap(double airGapPpm) {
         throw std::invalid_argument("ТКЛР оправы должен быть в пределах ±200 ppm/K");
 }
 
+using ThermalTrace = std::function<void(size_t, size_t, const SequentialSystem&, const Catalog&)>;
+
 std::vector<ThermalFocusSample> focusResolvedAtConditions(const SequentialSystem& nominal, const Catalog& catalog,
-    std::span<const ThermalCondition> conditions, double airGapPpm) {
+    std::span<const ThermalCondition> conditions, double airGapPpm, const ThermalTrace& trace = {}) {
     const auto errors = nominal.validate(catalog);
     if (!errors.empty()) throw std::invalid_argument(errors.front());
     if (hasCoordinates(nominal) || hasAnamorphicSurfaces(nominal) || nominal.signedMirrorSpacing ||
+        nominal.virtualImage || nominal.afocalImageSpace ||
         nominal.objectDistance != 0)
         throw std::invalid_argument("Терморасчёт фокуса доступен для центрированных систем с объектом на бесконечности");
 
@@ -114,7 +118,8 @@ std::vector<ThermalFocusSample> focusResolvedAtConditions(const SequentialSystem
     for (const auto& entry : data) spectral.materials.push_back(catalog.get(entry.first));
     std::vector<ThermalFocusSample> result;
     result.reserve(conditions.size() * nominal.wavelengths.size());
-    for (const auto& condition : conditions) {
+    for (size_t state = 0; state < conditions.size(); ++state) {
+        const auto& condition = conditions[state];
         const double temp = condition.temperatureC;
         auto geometry = nominal;
         const double delta = temp - thermalReferenceC, mount = 1 + airGapPpm * 1e-6 * delta;
@@ -131,11 +136,27 @@ std::vector<ThermalFocusSample> focusResolvedAtConditions(const SequentialSystem
             auto& surface = geometry.surfaces[i];
             const auto& next = gaps[i];
             const auto& glass = next == "AIR" ? previous : next;
-            surface.radius *= surface.kind == SurfaceKind::Stop ? mount : thermalScale(glass);
+            const double scale = surface.kind == SurfaceKind::Stop ? mount : thermalScale(glass);
+            surface.radius *= scale;
             surface.thickness *= thermalScale(next);
+            if (trace) {
+                surface.semiDiameter *= scale;
+                surface.clearRadius *= scale;
+                surface.aperture.halfX *= scale;
+                surface.aperture.halfY *= scale;
+                surface.aperture.obscuration *= scale;
+                surface.obscurationInner *= scale;
+                surface.obscurationOuter *= scale;
+                if (i == geometry.stop && usesPhysicalStop(nominal)) geometry.pupilDiameter *= scale;
+                for (size_t j = 0; j < surface.asphere.size(); ++j) {
+                    surface.asphere[j] /= std::pow(scale, 3 + 2 * j);
+                    surface.oddAsphere[j] /= std::pow(scale, 2 + 2 * j);
+                }
+            }
             previous = next;
         }
-        for (const auto wave : geometry.wavelengths) {
+        for (size_t w = 0; w < geometry.wavelengths.size(); ++w) {
+            const auto wave = geometry.wavelengths[w];
             const double air = dryAirIndex(wave.um, condition);
             std::vector<ThermalMaterialIndex> indices;
             for (size_t i = 1; i < spectral.materials.size(); ++i) {
@@ -151,6 +172,7 @@ std::vector<ThermalFocusSample> focusResolvedAtConditions(const SequentialSystem
                 throw std::invalid_argument("У системы нет конечного параксиального фокуса");
             result.push_back({temp, wave.um, air, first.efl, first.bfl,
                 first.bfl - geometry.surfaces.back().thickness - geometry.defocus, std::move(indices)});
+            if (trace && state != 0) trace(state - 1, w, geometry, spectral);
         }
     }
     return result;
@@ -285,18 +307,65 @@ namespace {
 struct GeometryEvaluation {
     ThermalGeometryMetrics metrics;
     std::vector<double> offsetsUm;
+    std::vector<double> fieldRmsUm, fieldSurvival;
+};
+
+// Combine each chromatic centroid and variance before measuring the full spot.
+struct ThermalSpot {
+    Vec3 mean;
+    double power = 0, moment = 0, survival = 1;
+
+    void add(const Spot& spot) {
+        const double flux = std::accumulate(spot.samples.begin(), spot.samples.end(), 0.,
+            [](double sum, const SpotSample& ray) { return sum + ray.power; });
+        if (spot.traceFailed() || !std::isfinite(spot.rms) || !std::isfinite(flux) || flux <= 0)
+            throw std::invalid_argument("Не удалось построить температурное пятно");
+        const Vec3 delta = spot.centroid - mean;
+        const double weight = flux / (power + flux);
+        moment += flux * (spot.rms * spot.rms + (1 - weight) * delta.norm2());
+        mean = mean + delta * weight;
+        power += flux;
+        survival = std::min(survival, double(spot.samples.size()) / spot.launched);
+    }
 };
 
 GeometryEvaluation evaluateThermalGeometry(const SequentialSystem& system,
     std::span<const ThermalCondition> conditions, const Catalog& catalog, const ThermalStudy& study,
-    bool fit, double targetEfl, double eflTolerance) {
-    const auto rows = focusResolvedAtConditions(system, catalog, conditions, study.airGapPpm);
+    const ThermalGeometryPlan& plan, bool fit, double targetEfl, const std::vector<Field>& angles,
+    const std::function<bool()>& cancelled) {
     GeometryEvaluation result;
+    std::vector<ThermalSpot> spots;
+    ThermalTrace trace;
+    if (plan.objective == ThermalGeometryObjective::SpotRms) {
+        spots.resize(study.states.size() * angles.size());
+        trace = [&](size_t state, size_t wave, const SequentialSystem& geometry, const Catalog& spectral) {
+            auto mono = geometry;
+            mono.fields = angles;
+            mono.fieldType = FieldType::Angle;
+            mono.wavelengths = {geometry.wavelengths[wave]};
+            mono.primary = 0;
+            mono.pupilGrid = plan.pupilGrid;
+            const double dt = study.states[state].environment.temperatureC - thermalReferenceC;
+            mono.defocus += study.sensorMotionUmPerK * dt / 1000;
+            if (mono.surfaces.back().thickness + mono.defocus < 0)
+                throw std::invalid_argument("Экран пересекает последнюю поверхность в заданных условиях");
+            const auto monochromatic = fieldSpots(mono, spectral, cancelled);
+            if (monochromatic.empty()) throw detail::SearchCancelled{};
+            for (size_t f = 0; f < angles.size(); ++f) {
+                auto& spot = spots[state * angles.size() + f];
+                spot.add(monochromatic[f]);
+                if (spot.survival < plan.minimumSurvival)
+                    throw std::invalid_argument("Слишком мало лучей достигает экрана в конфигурации «" +
+                        study.states[state].name + "», поле " + std::to_string(f + 1));
+            }
+        };
+    }
+    const auto rows = focusResolvedAtConditions(system, catalog, conditions, study.airGapPpm, trace);
     const size_t waves = system.wavelengths.size();
     auto& metrics = result.metrics;
     metrics.nominalEflMm = rows.at(system.primary).eflMm;
     const double target = std::isfinite(targetEfl) ? targetEfl : metrics.nominalEflMm;
-    if (std::abs(metrics.nominalEflMm - target) > eflTolerance)
+    if (std::abs(metrics.nominalEflMm - target) > plan.eflToleranceMm)
         throw std::invalid_argument("Опорное ЭФР вышло за заданный допуск");
     const double gap = system.surfaces.back().thickness + system.defocus;
     if (!std::isfinite(gap) || gap < 0)
@@ -313,7 +382,7 @@ GeometryEvaluation evaluateThermalGeometry(const SequentialSystem& system,
     long double covariance = 0, temperatureSquare = 0;
     for (size_t i = 0; i < study.states.size(); ++i) {
         const auto efl = rows[(i + 1) * waves + system.primary].eflMm;
-        if (std::abs(efl - target) > eflTolerance)
+        if (std::abs(efl - target) > plan.eflToleranceMm)
             throw std::invalid_argument("ЭФР вышло за допуск в конфигурации «" + study.states[i].name + "»");
         metrics.primaryEflByStateMm.push_back(efl);
         const double dt = study.states[i].environment.temperatureC - thermalReferenceC;
@@ -346,6 +415,24 @@ GeometryEvaluation evaluateThermalGeometry(const SequentialSystem& system,
     metrics.rmsFocusUm = double(std::sqrt(square));
     if (!std::isfinite(metrics.rmsFocusUm))
         throw std::invalid_argument("Ошибка фокуса вышла за численный диапазон");
+    if (!spots.empty()) {
+        double sumFields = 0;
+        for (const auto& field : angles) sumFields += field.weight;
+        if (!std::isfinite(sumFields) || sumFields <= 0)
+            throw std::invalid_argument("Некорректная сумма весов полей");
+        long double squareSpot = 0;
+        for (size_t i = 0; i < spots.size(); ++i) {
+            const auto& spot = spots[i];
+            const double rms = 1000 * std::sqrt(spot.moment / spot.power);
+            if (!std::isfinite(rms)) throw std::invalid_argument("Размер пятна вышел за численный диапазон");
+            result.fieldRmsUm.push_back(rms);
+            result.fieldSurvival.push_back(spot.survival);
+            const double fieldWeight = angles[i % angles.size()].weight / sumFields;
+            const double stateWeight = study.states[i / angles.size()].weight / sumStates;
+            squareSpot += static_cast<long double>(rms) * rms * fieldWeight * stateWeight;
+        }
+        metrics.rmsSpotUm = double(std::sqrt(squareSpot));
+    }
     return result;
 }
 }
@@ -354,6 +441,10 @@ ThermalGeometryResult optimizeThermalGeometry(SequentialSystem& system, const Ca
     ThermalStudy& study, const ThermalGeometryPlan& plan,
     std::function<bool(size_t, size_t, double)> progress) {
     study.validate();
+    const bool spots = plan.objective == ThermalGeometryObjective::SpotRms;
+    if (spots && (plan.pupilGrid < 3 || plan.pupilGrid > 65 ||
+        !std::isfinite(plan.minimumSurvival) || plan.minimumSurvival < 0 || plan.minimumSurvival > 1))
+        throw std::invalid_argument("Для пятна нужна сетка 3…65 и доля прошедших лучей от 0 до 1");
     if (!std::isfinite(plan.eflToleranceMm) || plan.eflToleranceMm <= 0)
         throw std::invalid_argument("Допуск ЭФР должен быть больше нуля");
     if (plan.fitSensorMotion &&
@@ -376,13 +467,33 @@ ThermalGeometryResult optimizeThermalGeometry(SequentialSystem& system, const Ca
     const auto aperture = clearSemiDiameters(resolved);
     std::vector<ThermalCondition> conditions{{}};
     for (const auto& state : study.states) conditions.push_back(state.environment);
-    const auto before = evaluateThermalGeometry(resolved, conditions, catalog, study,
-        false, std::numeric_limits<double>::quiet_NaN(), plan.eflToleranceMm);
+    std::vector<Field> angles;
+    if (spots)
+        for (const auto& field : resolved.fields) angles.push_back(angularField(resolved, catalog, field));
+    size_t progressDone = 0, progressTotal = 0;
+    double progressScore = 0;
+    const auto onProgress = [&](size_t done, size_t total, double score) {
+        progressDone = done;
+        progressTotal = total;
+        progressScore = score;
+        return !progress || progress(done, total, score);
+    };
+    const auto cancelled = [&] { return progress && !progress(progressDone, progressTotal, progressScore); };
+    ThermalGeometryResult result;
+    GeometryEvaluation before;
+    try {
+        before = evaluateThermalGeometry(resolved, conditions, catalog, study,
+            plan, false, std::numeric_limits<double>::quiet_NaN(), angles, cancelled);
+    } catch (const detail::SearchCancelled&) {
+        result.search.cancelled = true;
+        result.search.termination = "Остановлено пользователем";
+        return result;
+    }
     const double target = before.metrics.nominalEflMm;
 
     auto build = [&](const std::vector<double>& values) {
         auto trial = system;
-        for (size_t i = 0; i < values.size(); ++i)
+        for (size_t i = 0; i < plan.variables.size(); ++i)
             detail::setVariable(trial, plan.variables[i], values[i]);
         return trial;
     };
@@ -392,32 +503,48 @@ ThermalGeometryResult optimizeThermalGeometry(SequentialSystem& system, const Ca
         ranges.push_back({variable.lower, variable.upper, variable.step});
         start.push_back(variableValue(resolved, variable));
     }
-    auto evaluate = [&](const SequentialSystem& trial) {
+    const bool variableMotion = spots && plan.fitSensorMotion && study.minimumMotionUmPerK < study.maximumMotionUmPerK &&
+        std::any_of(study.states.begin(), study.states.end(), [](const auto& state) {
+            return state.environment.temperatureC != thermalReferenceC;
+        });
+    if (variableMotion) {
+        const double width = study.maximumMotionUmPerK - study.minimumMotionUmPerK;
+        ranges.push_back({study.minimumMotionUmPerK, study.maximumMotionUmPerK, width / 8});
+        start.push_back(study.sensorMotionUmPerK);
+    }
+    auto evaluate = [&](const SequentialSystem& trial, const std::vector<double>& values, bool watch) {
         const auto geometry = resolvedSystem(trial, catalog);
         const auto clear = clearSemiDiameters(geometry);
         for (size_t i = 0; i < clear.size(); ++i)
             if (resolved.surfaces[i].clipSemiDiameter && clear[i] + 1e-8 < aperture[i])
                 throw std::invalid_argument("Изменение геометрии уменьшает исходный просвет");
-        return evaluateThermalGeometry(geometry, conditions, catalog, study, plan.fitSensorMotion,
-                                       target, plan.eflToleranceMm);
+        auto candidate = study;
+        if (variableMotion) candidate.sensorMotionUmPerK = values.back();
+        return evaluateThermalGeometry(geometry, conditions, catalog, candidate, plan, plan.fitSensorMotion && !spots,
+            target, angles, watch ? std::function<bool()>(cancelled) : std::function<bool()>([] { return false; }));
+    };
+    const auto score = [](const GeometryEvaluation& value) {
+        return value.metrics.rmsSpotUm.value_or(value.metrics.rmsFocusUm);
     };
     auto found = detail::boundedCoordinateSearch(std::move(start), ranges, plan.iterations,
-        [&](const auto& values) { return evaluate(build(values)).metrics.rmsFocusUm; }, progress);
-    ThermalGeometryResult result;
+        [&](const auto& values) { return score(evaluate(build(values), values, true)); }, onProgress);
     result.search = std::move(found.result);
     result.before = result.after = before.metrics;
     if (result.search.cancelled) return result;
     auto best = build(found.x);
-    const auto after = evaluate(best);
+    const auto after = evaluate(best, found.x, false);
     applySolves(best, catalog);
     result.after = after.metrics;
-    if (result.search.before != before.metrics.rmsFocusUm)
-        result.search.history.insert(result.search.history.begin(), before.metrics.rmsFocusUm);
-    result.search.before = before.metrics.rmsFocusUm;
+    if (result.search.before != score(before))
+        result.search.history.insert(result.search.history.begin(), score(before));
+    result.search.before = score(before);
     const size_t waves = system.wavelengths.size();
     for (size_t i = 0; i < before.offsetsUm.size(); ++i)
         result.samples.push_back({i / waves, system.wavelengths[i % waves].um,
                                   before.offsetsUm[i], after.offsetsUm[i]});
+    for (size_t i = 0; i < before.fieldRmsUm.size(); ++i)
+        result.fieldSamples.push_back({i / angles.size(), i % angles.size(), before.fieldRmsUm[i],
+            after.fieldRmsUm[i], before.fieldSurvival[i], after.fieldSurvival[i]});
     system = std::move(best);
     study.sensorMotionUmPerK = after.metrics.sensorMotionUmPerK;
     return result;

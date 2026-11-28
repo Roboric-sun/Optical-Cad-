@@ -171,7 +171,8 @@ Window::Window(QWidget* parent)
             lastProjectDirectory_ = QFileInfo(path).absolutePath();
             path_.clear();
             status_->setText("Zemax ZMX: схема импортирована. DIAM задаёт контур; явные апертуры ограничивают лучи.");
-            if(!zemaxAnalysisLimitation(project_).isEmpty())status_->setText(zemaxAnalysisLimitation(project_));
+            if (project_.system.afocalImageSpace)
+                status_->setText("Zemax ZMX: афокальная схема импортирована. Анализы используют выходные углы.");
         } catch (const std::exception& e) { error(e); }
     })->setObjectName("importZemaxAction");
     action(edit, "Отменить", QKeySequence::Undo, [this] { undo(); })->setObjectName("undoAction");
@@ -1610,8 +1611,6 @@ void Window::thermalGeometryOptimization() {
     if (project_.mode) return;
     const auto revision = revision_;
     try {
-        const auto limitation = zemaxAnalysisLimitation(project_);
-        if (!limitation.isEmpty()) throw std::invalid_argument(limitation.toStdString());
         const auto model = project_;
         auto result = editThermalGeometry(this, model);
         if (!result) return;
@@ -2645,13 +2644,34 @@ void Window::designStudies(bool tolerances) {
 }
 void Window::firstOrderReport() {
     try {
-        const auto d=differentialFirstOrder(project_.system,project_.catalog,project_.system.wavelengths.at(project_.system.primary).um);
-        auto* dialog=new QDialog(this);dialog->setObjectName("firstOrderDialog");dialog->setAttribute(Qt::WA_DeleteOnClose);dialog->setWindowTitle("Дифференциальный первый порядок 4×4");dialog->resize(760,460);
+        QString report;
+        QString title = "Дифференциальный первый порядок 4×4";
+        if (project_.system.afocalImageSpace) {
+            const auto scale = angularScale(project_.system, project_.catalog, project_.system.fields.at(size_t(field_)));
+            const auto& m = scale.matrix;
+            title = "Угловое увеличение";
+            report = QString("Поле %1 · первичная длина волны\n"
+                "Главный луч на выходе (X, Y), угл. мин   %2   %3\n\n"
+                "Матрица углового увеличения X/Y\n%4\t%5\n%6\t%7\n")
+                .arg(field_ + 1).arg(num(scale.chiefRadians.x * arcminutesPerRadian))
+                .arg(num(scale.chiefRadians.y * arcminutesPerRadian))
+                .arg(num(m[0]), num(m[1]), num(m[2]), num(m[3]));
+        } else {
+            const auto d = differentialFirstOrder(project_.system, project_.catalog,
+                project_.system.wavelengths.at(project_.system.primary).um);
+            report = d.afocal ? "Афокальная система: блок оптической силы близок к нулю.\n" : "Система имеет оптическую силу.\n";
+            report += "Матрица (x, y, n·u, n·v): вход z=0 → локальная плоскость изображения.\n"
+                      "Численные центральные производные, шаг 1e-5 мм / рад. Апертуры отключены.\n\n";
+            for (size_t r = 0; r < 4; ++r) {
+                for (size_t c = 0; c < 4; ++c) report += QString::number(d.matrix[4*r+c], 'g', 10) + "\t";
+                report += "\n";
+            }
+            report += QString("\nПоказатель выходной среды: %1\nЛокальное направление опорного луча: (%2; %3; %4)\n"
+                              "Матрица описывает локальную линеаризацию около опорного луча.")
+                .arg(d.outputIndex).arg(d.chiefDirection.x).arg(d.chiefDirection.y).arg(d.chiefDirection.z);
+        }
+        auto* dialog=new QDialog(this);dialog->setObjectName("firstOrderDialog");dialog->setAttribute(Qt::WA_DeleteOnClose);dialog->setWindowTitle(title);dialog->resize(760,460);
         auto* layout=new QVBoxLayout(dialog);auto* text=new QPlainTextEdit;text->setObjectName("firstOrderText");text->setReadOnly(true);
-        QString report=d.afocal ? "Афокальная система: блок оптической силы близок к нулю.\n" : "Система имеет оптическую силу.\n";
-        report+="Матрица (x, y, n·u, n·v): вход z=0 → локальная плоскость изображения.\nЧисленные центральные производные, шаг 1e-5 мм / рад. Апертуры отключены.\n\n";
-        for(size_t r=0;r<4;++r){for(size_t c=0;c<4;++c)report+=QString::number(d.matrix[4*r+c],'g',10)+"\t";report+="\n";}
-        report+=QString("\nПоказатель выходной среды: %1\nЛокальное направление опорного луча: (%2; %3; %4)\nЭто локальная линеаризация, а не единое EFL для произвольной внеосевой системы.").arg(d.outputIndex).arg(d.chiefDirection.x).arg(d.chiefDirection.y).arg(d.chiefDirection.z);
         text->setPlainText(report);layout->addWidget(text);auto* close=new QDialogButtonBox(QDialogButtonBox::Close);layout->addWidget(close);connect(close,&QDialogButtonBox::rejected,dialog,&QDialog::close);dialog->show();
     }catch(const std::exception& e){error(e);}
 }
@@ -2690,6 +2710,10 @@ void Window::parameters() {
     form->addRow("Расстояние объекта, мм (0 = ∞)", distance);
     auto* defocus = spin(s.defocus, -10000, 10000);
     form->addRow("Дефокус, мм", defocus);
+    auto* afocal = new QCheckBox("Афокальное пространство · анализ по выходным углам");
+    afocal->setObjectName("parameterAfocalOutput");
+    afocal->setChecked(s.afocalImageSpace);
+    form->addRow(afocal);
     auto* aiming = new QComboBox;
     aiming->addItems({"Исходный режим Optical CAD", "Выключено", "Параксиальный размер STOP", "Реальный размер STOP"});
     aiming->setCurrentIndex(int(s.rayAiming));
@@ -2732,6 +2756,8 @@ void Window::parameters() {
             candidate.fieldType = FieldType(fieldType->currentIndex());
             candidate.objectDistance = distance->value();
             candidate.defocus = defocus->value();
+            candidate.afocalImageSpace = afocal->isChecked();
+            if (candidate.afocalImageSpace) candidate.virtualImage = false;
             candidate.pupilGrid = grid->value() | 1;
             candidate.rayAiming = RayAiming(aiming->currentIndex());
             candidate.fields.clear();
@@ -2850,8 +2876,10 @@ void Window::catalog() {
         const QStringList values = {str(m.name), indexAt(.5875618), num(m.vd), indexAt(.4861327),
             indexAt(.6562725), properties ? "TD и ТКЛР" : "—", waveRange, source};
         for (int c = 0; c < values.size(); ++c) table->setItem(r, c, new QTableWidgetItem(values[c]));
-        table->item(r, 0)->setToolTip(QString("Диапазон дисперсии %1–%2 мкм")
-            .arg(num(m.minWavelength), num(m.maxWavelength)));
+        auto dispersion = QString("Диапазон дисперсии %1–%2 мкм")
+            .arg(num(m.minWavelength), num(m.maxWavelength));
+        if (m.dispersion) dispersion += QString("\nФормула AGF %1").arg(m.dispersion->formula);
+        table->item(r, 0)->setToolTip(dispersion);
         if (properties)
             table->item(r, 5)->setToolTip(QString("ТКЛР %1 ppm/К · опорная температура %2 °C")
                 .arg(num(properties->expansionPpm), num(properties->index.referenceC)));
@@ -2976,6 +3004,10 @@ void Window::optimize(bool configured) {
         if (!project_.optimization) return;
     }
     auto project = project_;
+    if (!configured && project.system.afocalImageSpace) {
+        project.optimization = defaultOptimization(project.system, project.catalog);
+        configured = true;
+    }
     const auto startRevision = revision_;
     optimizationCancel_ = std::make_shared<std::atomic<bool>>(false);
     auto cancel = optimizationCancel_;
@@ -3171,20 +3203,23 @@ void Window::exportCSV() {
                      .arg(p.opd, 0, 'g', 14)
                      .arg(p.opd * 1000 / d.wave.wavelength, 0, 'g', 14));
     } else if (view == View::MTF) {
-        line("frequency_lp_per_mm,MTF_X,MTF_Y");
+        line(d.diffraction.pixelArcmin > 0 ? "frequency_cycles_per_arcmin,MTF_X,MTF_Y"
+                                          : "frequency_lp_per_mm,MTF_X,MTF_Y");
         for (size_t i = 0; i < d.diffraction.frequency.size(); ++i)
             line(QString("%1,%2,%3")
                      .arg(d.diffraction.frequency[i], 0, 'g', 14)
                      .arg(d.diffraction.mtfX[i], 0, 'g', 14)
                      .arg(d.diffraction.mtfY[i], 0, 'g', 14));
     } else if (view == View::PSF) {
-        line("x_um,y_um,normalized_energy");
+        const bool angular = d.diffraction.pixelArcmin > 0;
+        line(angular ? "x_arcmin,y_arcmin,normalized_energy" : "x_um,y_um,normalized_energy");
+        const double pixel = angular ? d.diffraction.pixelArcmin : d.diffraction.pixelUm;
         int n = d.diffraction.size;
         for (int y = 0; y < n; ++y)
             for (int x = 0; x < n; ++x)
                 line(QString("%1,%2,%3")
-                         .arg((x - n / 2) * d.diffraction.pixelUm, 0, 'g', 14)
-                         .arg((y - n / 2) * d.diffraction.pixelUm, 0, 'g', 14)
+                         .arg((x - n / 2) * pixel, 0, 'g', 14)
+                         .arg((y - n / 2) * pixel, 0, 'g', 14)
                          .arg(d.diffraction.psf[y * n + x], 0, 'g', 14));
     } else if (int(view) >= 10 && int(view) <= 13) {
         auto& curve = d.curves[int(view) - 10];
@@ -3200,14 +3235,17 @@ void Window::exportCSV() {
             line(row);
         }
     } else if (view == View::RMS) {
-        line(d.project.system.fieldType == FieldType::Angle ? "field,x_deg,y_deg,RMS_um,valid_rays,launched_rays" : "field,x_mm,y_mm,RMS_um,valid_rays,launched_rays");
+        const QString fieldUnit = d.project.system.fieldType == FieldType::Angle ? "deg" : "mm";
+        line(QString("field,x_%1,y_%1,RMS_%2,valid_rays,launched_rays")
+                 .arg(fieldUnit, d.angularSpots ? "arcmin" : "um"));
+        const double scale = d.angularSpots ? arcminutesPerRadian : 1000;
         for (size_t i = 0; i < d.spots.size(); ++i)
             line(QString("%1,%2,%3,%4,%5,%6")
                      .arg(i + 1)
                      .arg(d.project.system.fields[i].x)
                      .arg(d.project.system.fields[i].y)
                      .arg(d.spots[i].traceFailed() || !std::isfinite(d.spots[i].rms)
-                         ? QString() : QString::number(d.spots[i].rms * 1000, 'g', 14))
+                         ? QString() : QString::number(d.spots[i].rms * scale, 'g', 14))
                      .arg(d.spots[i].samples.size())
                      .arg(d.spots[i].launched));
     } else if (view == View::Layout) {
@@ -3217,7 +3255,8 @@ void Window::exportCSV() {
                 auto t = trace(
                     d.project.system, d.project.catalog,
                     pupilRay(d.project.system, d.project.catalog, d.project.system.fields[f],
-                             d.project.system.wavelengths[d.project.system.primary].um, 0, r / 5.));
+                             d.project.system.wavelengths[d.project.system.primary].um, 0, r / 5.),
+                    !d.project.system.afocalImageSpace);
                 for (size_t i = 0; i < t.points.size(); ++i) {
                     auto p = t.points[i];
                     line(QString("%1,%2,%3,%4,%5,%6")
@@ -3232,14 +3271,16 @@ void Window::exportCSV() {
     } else {
         if (d.spots.empty())
             return;
-        line("pupil_x,pupil_y,wavelength_um,image_x_mm,image_y_mm,power_weight");
+        line(d.angularSpots ? "pupil_x,pupil_y,wavelength_um,output_x_arcmin,output_y_arcmin,power_weight"
+                            : "pupil_x,pupil_y,wavelength_um,image_x_mm,image_y_mm,power_weight");
+        const double scale = d.angularSpots ? arcminutesPerRadian : 1;
         for (auto p : d.spots.at(d.field).samples)
             line(QString("%1,%2,%3,%4,%5,%6")
                      .arg(p.px)
                      .arg(p.py)
                      .arg(p.wavelength, 0, 'g', 14)
-                     .arg(p.image.x, 0, 'g', 14)
-                     .arg(p.image.y, 0, 'g', 14)
+                     .arg(p.image.x * scale, 0, 'g', 14)
+                     .arg(p.image.y * scale, 0, 'g', 14)
                      .arg(p.power, 0, 'g', 14));
     }
     QSaveFile file(path);
@@ -3537,7 +3578,8 @@ void Window::rayReport() {
         auto t =
             trace(s, project_.catalog,
                   pupilRay(s, project_.catalog, s.fields.at(field->currentIndex()),
-                           s.wavelengths.at(wave->currentIndex()).um, px->value(), py->value()));
+                           s.wavelengths.at(wave->currentIndex()).um, px->value(), py->value()),
+                  !s.afocalImageSpace);
         QString text = "ТОЧКИ ТРАЕКТОРИИ В ММ\n\nУзел\tX\tY\tZ\n";
         for (size_t i = 0; i < t.points.size(); ++i) {
             auto v = t.points[i];
@@ -3552,7 +3594,9 @@ void Window::rayReport() {
                                       "Некорректные данные"};
         text += QString("\nСтатус: %1\nOPL до последней физической поверхности: %2 "
                         "мм\nОтносительная мощность: %3\nВыходное направление: %4, %5, %6\n")
-                    .arg(statuses[int(t.status)])
+                    .arg(t.backwardImageProjection ? QString("Построена обратная проекция к виртуальной плоскости")
+                        : s.afocalImageSpace && t.status == TraceStatus::Complete ? QString("Луч прошёл выходную поверхность")
+                        : statuses[int(t.status)])
                     .arg(t.opl, 0, 'g', 12)
                     .arg(t.power, 0, 'g', 12)
                     .arg(t.exitDirection.x, 0, 'g', 12)

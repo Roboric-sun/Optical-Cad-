@@ -409,11 +409,16 @@ ConfigurationEvaluation evaluateConfigurations(const OpticalDesign& base,
         throw std::runtime_error("Переполнение общей функции качества");
     return out;
 }
+static bool afocalDisplayPlane(const SequentialSystem& system, DesignTarget target) {
+    return system.afocalImageSpace && (target.parameter == DesignParameter::Defocus ||
+        (target.parameter == DesignParameter::Thickness && target.index + 1 == system.surfaces.size()));
+}
 OptimizationResult optimizeConfigurations(OpticalDesign& base, std::vector<Configuration>& configs,
                                           const OptimizationPlan& p,
                                           std::function<bool(size_t, size_t, double)> progress) {
     require(validateConfigurations(base, configs));
     require(p.validate(base.system));
+    detail::validateMeritDomain(base.system, p, true);
     if (p.refocus || p.starts != 1)
         throw std::invalid_argument("Для общей оптимизации задайте явные дефокусы, выключите "
                                     "автофокус и выберите один старт");
@@ -440,6 +445,8 @@ OptimizationResult optimizeConfigurations(OpticalDesign& base, std::vector<Confi
                 throw std::invalid_argument(
                     "Общая переменная перекрыта значением конфигурации: уберите конфликт");
             if (v.variable) {
+                if (afocalDisplayPlane(base.system, v.target))
+                    throw std::invalid_argument("Для угловой оптимизации выбирайте физическую переменную конфигурации");
                 bindings.push_back({int(i), j, v.target});
                 ranges.push_back({v.lower, v.upper, v.step});
                 x.push_back(v.value);
@@ -614,6 +621,11 @@ ToleranceReport runTolerances(const OpticalDesign& base, const std::vector<Confi
                               const OptimizationPlan& p, const TolerancePlan& plan,
                               std::function<bool(size_t, size_t, double)> progress) {
     require(plan.validate(base, configs));
+    detail::validateMeritDomain(base.system, p);
+    const auto displayPlane = [&](const auto& t) { return afocalDisplayPlane(base.system, t.target); };
+    if (std::any_of(plan.operands.begin(), plan.operands.end(), displayPlane) ||
+        std::any_of(plan.compensators.begin(), plan.compensators.end(), displayPlane))
+        throw std::invalid_argument("Для угловых допусков и компенсаторов выбирайте физические элементы системы");
     auto alignment = [](DesignTarget t) {
         return t.parameter >= DesignParameter::DecenterX && t.parameter <= DesignParameter::TiltZ;
     };
@@ -628,7 +640,8 @@ ToleranceReport runTolerances(const OpticalDesign& base, const std::vector<Confi
         for (const auto& o : p.operands)
             if (o.kind != MeritKind::SpotRMS && o.kind != MeritKind::CentroidX &&
                 o.kind != MeritKind::CentroidY && o.kind != MeritKind::Throughput &&
-                o.kind != MeritKind::ImageDistance)
+                o.kind != MeritKind::ImageDistance && o.kind != MeritKind::AngularRMS &&
+                o.kind != MeritKind::AngularMagnificationX && o.kind != MeritKind::AngularMagnificationY)
                 throw std::invalid_argument(
                     "Допуски юстировки требуют геометрической функции качества: пятно, центр, "
                     "пропускание или положение изображения");

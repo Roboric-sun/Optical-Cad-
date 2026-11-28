@@ -112,9 +112,35 @@ int main(int argc,char** argv) {
         changed=bytes;changed.replace("DISZ 46.7","DISZ -1000");
         const auto virtualImage=importZemax(changed);
         near(virtualImage.system.defocus,-1000,1e-12,"negative image interval retained as native defocus");
-        check(!zemaxAnalysisLimitation(virtualImage).isEmpty(),"virtual image requires explicit analysis limitation");
+        check(virtualImage.system.virtualImage && !virtualImage.system.afocalImageSpace,
+              "virtual image is geometrically traceable");
+        const auto reopenedVirtual = deserializeProject(serializeProject(virtualImage));
+        check(reopenedVirtual.system.virtualImage, "virtual plane survives native save");
+        auto legacy = QJsonDocument::fromJson(serializeProject(virtualImage)).object();
+        auto legacySeq = legacy["sequential"].toObject();
+        legacySeq.remove("virtualImage");
+        legacy["sequential"] = legacySeq;
+        legacy["version"] = 14;
+        check(deserializeProject(QJsonDocument(legacy).toJson()).system.virtualImage,
+              "old imported virtual projects gain explicit projection");
         changed=bytes;changed.replace("FTYP 0 0 3 3 0 0 0","FTYP 0 0 3 3 0 0 1");
-        check(!zemaxAnalysisLimitation(importZemax(changed)).isEmpty(),"afocal flag cannot silently become an ordinary image analysis");
+        const auto afocal = importZemax(changed);
+        check(afocal.system.afocalImageSpace && !afocal.system.virtualImage,
+              "afocal flag selects angular image analysis");
+        const auto afocalSaved = QJsonDocument::fromJson(serializeProject(afocal)).object();
+        check(afocalSaved["version"] == 19 && deserializeProject(serializeProject(afocal)).system.afocalImageSpace,
+              "afocal space survives native save");
+        auto oldAfocal = afocalSaved;
+        auto oldSequence = oldAfocal["sequential"].toObject();
+        oldSequence.remove("afocalImageSpace");
+        oldAfocal["sequential"] = oldSequence;
+        oldAfocal["version"] = 18;
+        check(deserializeProject(QJsonDocument(oldAfocal).toJson()).system.afocalImageSpace,
+              "older Zemax imports inherit angular analysis from their metadata");
+        auto toggled = afocal;
+        toggled.system.afocalImageSpace = false;
+        check(!deserializeProject(serializeProject(toggled)).system.afocalImageSpace,
+              "Turning angular mode off survives save without discarding the original import flag");
         auto spherical = imported.system;
         spherical.fields = {{0,0,1}};
         spherical.surfaces.resize(1);

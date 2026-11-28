@@ -43,6 +43,9 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
     }
     std::vector<std::string> out;
     if (inputStokes && !validStokes(*inputStokes)) out.push_back("Некорректный входной вектор Стокса");
+    if (afocalImageSpace && (virtualImage || fieldType == FieldType::ParaxialImageHeight ||
+                             fieldType == FieldType::RealImageHeight))
+        out.push_back("Афокальный режим требует поля в углах или высотах объекта");
     if (surfaces.empty() || surfaces.size() > 500)
         out.push_back("Нужно от 1 до 500 поверхностей");
     if (stop >= surfaces.size())
@@ -392,12 +395,13 @@ RayTrace PreparedTrace::trace(Ray ray, bool toImage, size_t through, bool apertu
                 return out;
             }
             double t = -origin.z / direction.z;
-            if (t < 0) {
+            if (t < 0 && !sys.virtualImage) {
                 out.status = TraceStatus::Miss;
                 return out;
             }
             out.image = ray.origin + ray.direction * t;
-            attenuate(t);
+            out.backwardImageProjection = t < 0;
+            if (!out.backwardImageProjection) attenuate(t);
             out.imageLocal=frames.image.local(out.image);
             out.points.push_back(out.image);
         }
@@ -683,6 +687,8 @@ Paraxial paraxial(const SequentialSystem& s, const Catalog& cat, double w) {
     return {efl, -n * A / C, std::abs(efl) / s.pupilDiameter, working, {A, B, C, D}};
 }
 double autofocus(SequentialSystem& s, const Catalog& c) {
+    if (s.afocalImageSpace) throw std::invalid_argument("Автофокус требует конечной плоскости изображения");
+    if (s.virtualImage) throw std::invalid_argument("Автофокус виртуального изображения ещё не поддерживается");
     if(hasCoordinates(s))throw std::invalid_argument("Автофокус локальных систем ещё не поддержан; оптимизируйте последний промежуток по RMS");
     if (s.surfaces.empty() || s.fields.empty() || s.primary >= s.wavelengths.size())
         throw std::invalid_argument("Autofocus requires surfaces, fields and a primary wavelength");

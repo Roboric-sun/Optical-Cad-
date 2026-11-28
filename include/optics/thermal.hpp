@@ -51,24 +51,34 @@ struct ThermalStudyReport {
     double beforeRmsUm, afterRmsUm, beforeMaxUm, afterMaxUm;
     bool limited;
 };
+enum class ThermalGeometryObjective { ParaxialFocus, SpotRms };
 struct ThermalGeometryPlan {
     std::vector<OptimizationVariable> variables;
     double eflToleranceMm = 0; // absolute allowed change from starting nominal primary EFL
     size_t iterations = 30;
     bool fitSensorMotion = true;
+    ThermalGeometryObjective objective = ThermalGeometryObjective::ParaxialFocus;
+    int pupilGrid = 9;
+    double minimumSurvival = .85;
 };
 struct ThermalGeometryMetrics {
     double nominalEflMm = 0, rmsFocusUm = 0, maxFocusUm = 0, sensorMotionUmPerK = 0;
     std::vector<double> primaryEflByStateMm;
+    std::optional<double> rmsSpotUm;
 };
 struct ThermalGeometrySample {
     size_t state;
     double wavelengthUm, beforeFocusUm, afterFocusUm;
 };
+struct ThermalGeometryFieldSample {
+    size_t state, field;
+    double beforeRmsUm, afterRmsUm, beforeSurvival, afterSurvival;
+};
 struct ThermalGeometryResult {
     OptimizationResult search;
     ThermalGeometryMetrics before, after;
     std::vector<ThermalGeometrySample> samples;
+    std::vector<ThermalGeometryFieldSample> fieldSamples;
 };
 bool thermalGeometryVariable(VariableParameter);
 ThermalGeometryPlan defaultThermalGeometryPlan(const SequentialSystem&, const Catalog&, const ThermalStudy&);

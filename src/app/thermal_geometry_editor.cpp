@@ -1,6 +1,7 @@
 #include "thermal_study_editor.hpp"
 #include "number_input.hpp"
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -47,6 +48,9 @@ QString summarize(const ThermalGeometryResult& r, const Project& before, const P
         .arg(formatted(r.before.rmsFocusUm), formatted(r.after.rmsFocusUm), formatted(r.before.maxFocusUm),
              formatted(r.after.maxFocusUm), formatted(r.before.nominalEflMm), formatted(r.after.nominalEflMm),
              formatted(r.before.sensorMotionUmPerK), formatted(r.after.sensorMotionUmPerK));
+    if (r.before.rmsSpotUm && r.after.rmsSpotUm)
+        report.prepend(QString("RMS пятна по полям %1 → %2 мкм\n")
+            .arg(formatted(*r.before.rmsSpotUm), formatted(*r.after.rmsSpotUm)));
     report += QString("%1 · оценок %2\n\nПеременные, мм\n")
         .arg(QString::fromStdString(r.search.termination)).arg(r.search.evaluations);
     for (const auto& variable : plan.variables)
@@ -66,6 +70,12 @@ QString summarize(const ThermalGeometryResult& r, const Project& before, const P
         report += QString("  λ %1 мкм   фокус − экран %2 → %3 мкм\n")
             .arg(formatted(sample.wavelengthUm), formatted(sample.beforeFocusUm), formatted(sample.afterFocusUm));
     }
+    if (!r.fieldSamples.empty()) report += "\nRMS пятна и доля прошедших лучей по полям\n";
+    for (const auto& sample : r.fieldSamples)
+        report += QString("%1 · поле %2   %3 → %4 мкм · %5 → %6 %\n")
+            .arg(QString::fromStdString(states.at(sample.state).name)).arg(sample.field + 1)
+            .arg(formatted(sample.beforeRmsUm), formatted(sample.afterRmsUm),
+                formatted(100 * sample.beforeSurvival), formatted(100 * sample.afterSurvival));
     return report;
 }
 
@@ -96,6 +106,20 @@ std::optional<Project> editThermalGeometry(QWidget* parent, const Project& proje
     iterations->setValue(int(defaults.iterations));
     auto* fit = new QCheckBox("Подбирать также тепловое перемещение экрана");
     fit->setChecked(defaults.fitSensorMotion);
+    auto* objective = new QComboBox;
+    objective->setObjectName("thermalGeometryObjective");
+    objective->addItems({"Параксиальный фокус", "RMS пятна по полям"});
+    auto* pupil = new QSpinBox;
+    pupil->setRange(3, 65);
+    pupil->setValue(defaults.pupilGrid);
+    pupil->setEnabled(false);
+    auto* survival = new QSpinBox;
+    survival->setRange(0, 100);
+    survival->setValue(int(100 * defaults.minimumSurvival));
+    survival->setEnabled(false);
+    form->addRow("Цель оптимизации", objective);
+    form->addRow("Сетка зрачка", pupil);
+    form->addRow("Минимум прошедших лучей, %", survival);
     form->addRow("Допуск ЭФР, мм", tolerance);
     form->addRow("Число итераций", iterations);
     form->addRow(fit);
@@ -174,6 +198,13 @@ std::optional<Project> editThermalGeometry(QWidget* parent, const Project& proje
     QObject::connect(tolerance, &QLineEdit::textChanged, &dialog, invalidate);
     QObject::connect(iterations, &QSpinBox::valueChanged, &dialog, invalidate);
     QObject::connect(fit, &QCheckBox::toggled, &dialog, invalidate);
+    QObject::connect(objective, &QComboBox::currentIndexChanged, &dialog, [&](int index) {
+        pupil->setEnabled(index == 1);
+        survival->setEnabled(index == 1);
+        invalidate();
+    });
+    QObject::connect(pupil, &QSpinBox::valueChanged, &dialog, invalidate);
+    QObject::connect(survival, &QSpinBox::valueChanged, &dialog, invalidate);
     QObject::connect(&timer, &QTimer::timeout, &dialog, [&] {
         progress->setRange(0, int(total->load()));
         progress->setValue(int(done->load()));
@@ -185,6 +216,9 @@ std::optional<Project> editThermalGeometry(QWidget* parent, const Project& proje
         tolerance->setEnabled(true);
         iterations->setEnabled(true);
         fit->setEnabled(true);
+        objective->setEnabled(true);
+        pupil->setEnabled(objective->currentIndex() == 1);
+        survival->setEnabled(objective->currentIndex() == 1);
         run->setEnabled(true);
         buttons->button(QDialogButtonBox::Cancel)->setText("Закрыть");
         auto outcome = watcher.result();
@@ -199,6 +233,10 @@ std::optional<Project> editThermalGeometry(QWidget* parent, const Project& proje
             plan.iterations = size_t(iterations->value());
             plan.eflToleranceMm = readValue(tolerance->text(), "Допуск ЭФР");
             plan.fitSensorMotion = fit->isChecked();
+            plan.objective = objective->currentIndex() == 1 ? ThermalGeometryObjective::SpotRms
+                                                           : ThermalGeometryObjective::ParaxialFocus;
+            plan.pupilGrid = pupil->value();
+            plan.minimumSurvival = survival->value() / 100.;
             for (int row = 0; row < variables->rowCount(); ++row) {
                 if (variables->item(row, 0)->checkState() != Qt::Checked) continue;
                 auto variable = bindings[size_t(row)];
@@ -211,6 +249,9 @@ std::optional<Project> editThermalGeometry(QWidget* parent, const Project& proje
             tolerance->setEnabled(false);
             iterations->setEnabled(false);
             fit->setEnabled(false);
+            objective->setEnabled(false);
+            pupil->setEnabled(false);
+            survival->setEnabled(false);
             run->setEnabled(false);
             cancel->store(false);
             progress->setRange(0, 0);
