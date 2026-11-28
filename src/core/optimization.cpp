@@ -66,8 +66,13 @@ void detail::setVariable(SequentialSystem& s, const OptimizationVariable& v, dou
     default: throw std::invalid_argument("Unknown optimization parameter");
     }
 }
-std::vector<std::string> OptimizationPlan::validate(const SequentialSystem& s) const {
+std::vector<std::string> OptimizationPlan::validate(const SequentialSystem& s, bool changingGeometry) const {
     std::vector<std::string> errors;
+    try {
+        detail::validateMeritDomain(s, *this, changingGeometry);
+    } catch (const std::invalid_argument& e) {
+        errors.push_back(e.what());
+    }
     if (variables.empty() || variables.size() > 64 || operands.empty() || operands.size() > 64)
         errors.push_back("Нужно 1…64 переменных и 1…64 критериев");
     if (iterations < 1 || iterations > 100 || pupilGrid < 3 || pupilGrid > 33 ||
@@ -164,8 +169,7 @@ OptimizationPlan defaultOptimization(const SequentialSystem& s, const Catalog& c
 }
 MeritEvaluation evaluateMerit(const SequentialSystem& s, const Catalog& c,
                              const OptimizationPlan& p) {
-    detail::validateMeritDomain(s, p);
-    auto errors = p.validate(s);
+    auto errors = p.validate(s, false);
     if (!errors.empty()) throw std::invalid_argument(errors.front());
     if (!s.solves.empty()) return evaluateMerit(resolvedSystem(s, c), c, p);
     if (errors.empty())
@@ -189,13 +193,13 @@ MeritEvaluation evaluateMerit(const SequentialSystem& s, const Catalog& c,
         }
         for (auto f : s.fields) {
             auto sp = s.afocalImageSpace ? angularSpot(s, c, f, p.pupilGrid) : spot(s, c, f, p.pupilGrid);
-            const double incident = double(sp.launched) / s.wavelengths.size() * waveWeights;
+            const double incident = double(sp.launched) / s.wavelengths.size() * (waveWeights / sp.wavelengthWeightScale);
             double transmitted = 0, surviving = 0;
             for (auto sample : sp.samples)
                 transmitted += sample.power;
             // Count survival using the input spectral weights, independent of coatings/Fresnel.
             for (const auto& [um, group] : groups)
-                surviving += group.first / group.second *
+                surviving += (group.first / sp.wavelengthWeightScale) / group.second *
                     std::count_if(sp.samples.begin(), sp.samples.end(),
                                   [um](auto a) { return a.wavelength == um; });
             if (incident <= 0 || surviving / incident + 1e-12 < p.minimumThroughput)
@@ -217,7 +221,7 @@ MeritEvaluation evaluateMerit(const SequentialSystem& s, const Catalog& c,
             case MeritKind::AngularRMS: {
                 const auto& sp = spots.at(f);
                 if (sp.traceFailed() || !std::isfinite(sp.rms))
-                    throw std::runtime_error("Недостаточно лучей для углового RMS в функции качества");
+                    throw std::runtime_error("Недостоверное пятно в функции качества, поле " + std::to_string(f + 1));
                 return sp.rms * arcminutesPerRadian;
             }
             case MeritKind::AngularMagnificationX:
@@ -228,9 +232,8 @@ MeritEvaluation evaluateMerit(const SequentialSystem& s, const Catalog& c,
             case MeritKind::CentroidX:
             case MeritKind::CentroidY: {
                 const auto& sp = spots.at(f);
-                double power = 0;
-                for (auto a : sp.samples) power += a.power;
-                if (power <= 0) throw std::runtime_error("Пятно не содержит энергии");
+                if (sp.traceFailed() || !std::isfinite(sp.rms))
+                    throw std::runtime_error("Недостоверное пятно в функции качества, поле " + std::to_string(f + 1));
                 return o.kind == MeritKind::SpotRMS ? sp.rms :
                        o.kind == MeritKind::CentroidX ? sp.centroid.x : sp.centroid.y;
             }

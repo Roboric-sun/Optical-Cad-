@@ -3,6 +3,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <set>
 
 namespace optics {
 namespace {
@@ -78,6 +79,24 @@ void checkAirGap(double airGapPpm) {
         throw std::invalid_argument("ТКЛР оправы должен быть в пределах ±200 ppm/K");
 }
 
+std::pair<double, double> screenMotionBounds(const SequentialSystem& system, const ThermalStudy& study, bool fit) {
+    if (system.surfaces.empty()) throw std::invalid_argument("Нет поверхности перед экраном");
+    const double gap = system.surfaces.back().thickness + system.defocus;
+    if (!std::isfinite(gap) || gap < 0)
+        throw std::invalid_argument("Плоскость изображения должна находиться за последней поверхностью");
+    double lower = fit ? study.minimumMotionUmPerK : study.sensorMotionUmPerK;
+    double upper = fit ? study.maximumMotionUmPerK : study.sensorMotionUmPerK;
+    for (const auto& state : study.states) {
+        const double dt = state.environment.temperatureC - thermalReferenceC;
+        const double expanded = gap * (1 + study.airGapPpm * 1e-6 * dt);
+        if (dt > 0) lower = std::max(lower, -1000 * (expanded / dt));
+        if (dt < 0) upper = std::min(upper, -1000 * (expanded / dt));
+        if (lower > upper)
+            throw std::invalid_argument("Экран пересекает последнюю поверхность в конфигурации «" + state.name + "»");
+    }
+    return {lower, upper};
+}
+
 using ThermalTrace = std::function<void(size_t, size_t, const SequentialSystem&, const Catalog&)>;
 
 std::vector<ThermalFocusSample> focusResolvedAtConditions(const SequentialSystem& nominal, const Catalog& catalog,
@@ -116,6 +135,17 @@ std::vector<ThermalFocusSample> focusResolvedAtConditions(const SequentialSystem
     Catalog spectral;
     spectral.materials = {catalog.get("AIR")};
     for (const auto& entry : data) spectral.materials.push_back(catalog.get(entry.first));
+    const size_t bulkEnd = spectral.materials.size();
+    if (trace) {
+        // Film thickness and film-only dispersion remain at catalog values.
+        // A material also used in bulk shares the existing bulk index correction.
+        std::set<std::string> filmOnly;
+        for (const auto& surface : nominal.surfaces)
+            for (const auto& layer : surface.coating.layers)
+                if (layer.material != "AIR" && !data.contains(layer.material))
+                    filmOnly.insert(layer.material);
+        for (const auto& name : filmOnly) spectral.materials.push_back(catalog.get(name));
+    }
     std::vector<ThermalFocusSample> result;
     result.reserve(conditions.size() * nominal.wavelengths.size());
     for (size_t state = 0; state < conditions.size(); ++state) {
@@ -159,7 +189,7 @@ std::vector<ThermalFocusSample> focusResolvedAtConditions(const SequentialSystem
             const auto wave = geometry.wavelengths[w];
             const double air = dryAirIndex(wave.um, condition);
             std::vector<ThermalMaterialIndex> indices;
-            for (size_t i = 1; i < spectral.materials.size(); ++i) {
+            for (size_t i = 1; i < bulkEnd; ++i) {
                 auto& material = spectral.materials[i];
                 const auto& original = catalog.get(material.name);
                 const double absolute = absoluteIndex(original, data.at(material.name).index, wave.um, temp);
@@ -231,7 +261,9 @@ ThermalStudyReport thermalStudyReport(const SequentialSystem& system, const Cata
         conditions.push_back(state.environment);
         stateWeights += state.weight;
     }
-    const auto focus = focusResolvedAtConditions(resolvedSystem(system, catalog), catalog, conditions, study.airGapPpm);
+    const auto geometry = resolvedSystem(system, catalog);
+    const auto focus = focusResolvedAtConditions(geometry, catalog, conditions, study.airGapPpm);
+    const auto [lower, upper] = screenMotionBounds(geometry, study, fit);
     const size_t waveCount = system.wavelengths.size();
     double wavelengthWeights = 0;
     for (const auto wave : system.wavelengths) wavelengthWeights += wave.weight;
@@ -267,8 +299,8 @@ ThermalStudyReport thermalStudyReport(const SequentialSystem& system, const Cata
             throw std::invalid_argument("Для подбора добавьте конфигурацию с температурой, отличной от 20 °C");
         const long double optimum = covariance / temperatureSquare;
         report.afterMotionUmPerK = double(std::clamp(optimum,
-            static_cast<long double>(study.minimumMotionUmPerK), static_cast<long double>(study.maximumMotionUmPerK)));
-        report.limited = optimum < study.minimumMotionUmPerK || optimum > study.maximumMotionUmPerK;
+            static_cast<long double>(lower), static_cast<long double>(upper)));
+        report.limited = optimum < lower || optimum > upper;
     }
     long double beforeSquare = 0, afterSquare = 0;
     for (const auto& row : drift) {
@@ -315,17 +347,19 @@ struct ThermalSpot {
     Vec3 mean;
     double power = 0, moment = 0, survival = 1;
 
-    void add(const Spot& spot) {
-        const double flux = std::accumulate(spot.samples.begin(), spot.samples.end(), 0.,
+    void add(const Spot& spot, double spectralWeight) {
+        const double samplePower = std::accumulate(spot.samples.begin(), spot.samples.end(), 0.,
             [](double sum, const SpotSample& ray) { return sum + ray.power; });
-        if (spot.traceFailed() || !std::isfinite(spot.rms) || !std::isfinite(flux) || flux <= 0)
+        if (spot.traceFailed() || !std::isfinite(spot.rms) || !std::isfinite(samplePower) || samplePower <= 0)
             throw std::invalid_argument("Не удалось построить температурное пятно");
+        survival = std::min(survival, double(spot.samples.size()) / spot.launched);
+        const double flux = samplePower * spectralWeight;
+        if (flux == 0) return;
         const Vec3 delta = spot.centroid - mean;
         const double weight = flux / (power + flux);
         moment += flux * (spot.rms * spot.rms + (1 - weight) * delta.norm2());
         mean = mean + delta * weight;
         power += flux;
-        survival = std::min(survival, double(spot.samples.size()) / spot.launched);
     }
 };
 
@@ -334,26 +368,28 @@ GeometryEvaluation evaluateThermalGeometry(const SequentialSystem& system,
     const ThermalGeometryPlan& plan, bool fit, double targetEfl, const std::vector<Field>& angles,
     const std::function<bool()>& cancelled) {
     GeometryEvaluation result;
+    const auto [lower, upper] = screenMotionBounds(system, study, fit);
     std::vector<ThermalSpot> spots;
     ThermalTrace trace;
     if (plan.objective == ThermalGeometryObjective::SpotRms) {
+        const auto strongest = std::max_element(system.wavelengths.begin(), system.wavelengths.end(),
+            [](auto a, auto b) { return a.weight < b.weight; });
+        const double maxWeight = strongest == system.wavelengths.end() ? 1 : strongest->weight;
         spots.resize(study.states.size() * angles.size());
-        trace = [&](size_t state, size_t wave, const SequentialSystem& geometry, const Catalog& spectral) {
+        trace = [&, maxWeight](size_t state, size_t wave, const SequentialSystem& geometry, const Catalog& spectral) {
             auto mono = geometry;
             mono.fields = angles;
             mono.fieldType = FieldType::Angle;
-            mono.wavelengths = {geometry.wavelengths[wave]};
+            mono.wavelengths = {{geometry.wavelengths[wave].um, 1}};
             mono.primary = 0;
             mono.pupilGrid = plan.pupilGrid;
             const double dt = study.states[state].environment.temperatureC - thermalReferenceC;
             mono.defocus += study.sensorMotionUmPerK * dt / 1000;
-            if (mono.surfaces.back().thickness + mono.defocus < 0)
-                throw std::invalid_argument("Экран пересекает последнюю поверхность в заданных условиях");
             const auto monochromatic = fieldSpots(mono, spectral, cancelled);
             if (monochromatic.empty()) throw detail::SearchCancelled{};
             for (size_t f = 0; f < angles.size(); ++f) {
                 auto& spot = spots[state * angles.size() + f];
-                spot.add(monochromatic[f]);
+                spot.add(monochromatic[f], geometry.wavelengths[wave].weight / maxWeight);
                 if (spot.survival < plan.minimumSurvival)
                     throw std::invalid_argument("Слишком мало лучей достигает экрана в конфигурации «" +
                         study.states[state].name + "», поле " + std::to_string(f + 1));
@@ -367,11 +403,6 @@ GeometryEvaluation evaluateThermalGeometry(const SequentialSystem& system,
     const double target = std::isfinite(targetEfl) ? targetEfl : metrics.nominalEflMm;
     if (std::abs(metrics.nominalEflMm - target) > plan.eflToleranceMm)
         throw std::invalid_argument("Опорное ЭФР вышло за заданный допуск");
-    const double gap = system.surfaces.back().thickness + system.defocus;
-    if (!std::isfinite(gap) || gap < 0)
-        throw std::invalid_argument("Плоскость изображения должна находиться за последней поверхностью");
-    double lower = fit ? study.minimumMotionUmPerK : study.sensorMotionUmPerK;
-    double upper = fit ? study.maximumMotionUmPerK : study.sensorMotionUmPerK;
     double sumStates = 0, sumWaves = 0;
     for (const auto& state : study.states) sumStates += state.weight;
     for (const auto& wave : system.wavelengths) sumWaves += wave.weight;
@@ -386,17 +417,12 @@ GeometryEvaluation evaluateThermalGeometry(const SequentialSystem& system,
             throw std::invalid_argument("ЭФР вышло за допуск в конфигурации «" + study.states[i].name + "»");
         metrics.primaryEflByStateMm.push_back(efl);
         const double dt = study.states[i].environment.temperatureC - thermalReferenceC;
-        const double expanded = gap * (1 + study.airGapPpm * 1e-6 * dt);
-        if (dt > 0) lower = std::max(lower, -1000 * expanded / dt);
-        if (dt < 0) upper = std::min(upper, -1000 * expanded / dt);
         if (fit) {
             for (size_t w = 0; w < waves; ++w)
                 covariance += weight(i, w) * dt * (1000 * rows[(i + 1) * waves + w].imageOffsetMm);
             temperatureSquare += (static_cast<long double>(study.states[i].weight) / sumStates) * dt * dt;
         }
     }
-    if (lower > upper)
-        throw std::invalid_argument("Экран пересекает последнюю поверхность в заданных условиях");
     metrics.sensorMotionUmPerK = std::clamp(study.sensorMotionUmPerK, lower, upper);
     if (fit && temperatureSquare > 0)
         metrics.sensorMotionUmPerK = double(std::clamp(covariance / temperatureSquare,

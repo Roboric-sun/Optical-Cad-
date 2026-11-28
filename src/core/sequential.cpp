@@ -475,12 +475,25 @@ PreparedTrace::PreparedTrace(const SequentialSystem& s, const Catalog& c, bool a
     }
 }
 
+// TILTSURF changes the sag, but its X/Y field coordinates retain the system axes.
+static Vec3 objectPoint(const SequentialSystem& system, double sx, double sy) {
+    const double distance = system.objectDistance;
+    Vec3 point{-distance * sx, -distance * sy, -distance};
+    if (system.objectTilt.norm2() != 0) {
+        const auto normal = Pose{{}, system.objectTilt}.rotate({0, 0, 1});
+        if (std::abs(normal.z) < 1e-12)
+            throw std::invalid_argument("Наклонная плоскость объекта не задаёт единственную высоту вдоль оси Z");
+        point.z -= (normal.x * point.x + normal.y * point.y) / normal.z;
+    }
+    return point;
+}
+
 Ray PreparedTrace::launch(Field f, double wavelength, double px, double py) const {
     const double sx = tan(f.x * deg), sy = tan(f.y * deg);
     const double radius = system.pupilDiameter / 2;
     const double distance = system.objectDistance;
     if (distance > 0) {
-        const Vec3 object = Pose{{0,0,-distance}, system.objectTilt}.world({-distance*sx,-distance*sy,0});
+        const Vec3 object = objectPoint(system, sx, sy);
         const double lx = entrancePlane.x - object.z;
         const double ly = entrancePlane.y - object.z;
         if (std::abs(lx) < 1e-10 || std::abs(ly) < 1e-10)
@@ -552,8 +565,7 @@ Ray PreparedTrace::aim(Field f, double w, double px, double py) const {
         Vec3 target{x, y, stopZ};
         Ray ray;
         if (s.objectDistance > 0) {
-            ray.origin = Pose{{0,0,start}, s.objectTilt}.world(
-                {-s.objectDistance * tan(f.x * deg), -s.objectDistance * tan(f.y * deg), 0});
+            ray.origin = objectPoint(s, std::tan(f.x * deg), std::tan(f.y * deg));
             ray.direction = (target - ray.origin).unit();
         } else {
             ray.direction = direction;
@@ -646,15 +658,20 @@ double apertureDiameter(const SequentialSystem& sys, const Catalog& c, ApertureT
     if (power < 1e-12) throw std::invalid_argument("NA не определена для коллимированного выходного пучка");
     return 2 * n * tan(asin(value / n)) / power;
 }
-Paraxial paraxial(const SequentialSystem& s, const Catalog& cat, double w) {
-    if (!s.solves.empty()) return paraxial(resolvedSystem(s, cat), cat, w);
-    if(hasCoordinates(s) || hasAnamorphicSurfaces(s))throw std::invalid_argument("Для локальных/неосесимметричных систем используйте дифференциальный первый порядок");
-    double A = 1, B = 0, C = 0, D = 1, n = 1;
+namespace {
+struct ParaxialTransfer { double A = 1, B = 0, C = 0, D = 1, n = 1; };
+
+ParaxialTransfer centeredTransfer(const SequentialSystem& s, const Catalog& cat, double w, size_t end) {
+    ParaxialTransfer transfer;
+    auto& [A, B, C, D, n] = transfer;
+    const bool automaticAxis = autoReflectAxis(s);
     int direction = 1;
-    for (size_t i = 0; i < s.surfaces.size(); ++i) {
+    for (size_t i = 0; i < end; ++i) {
         const auto& surface = s.surfaces[i];
         if (surface.tilt.norm2() > 0 || surface.decenter.norm2() > 0)
             throw std::invalid_argument("Для наклонённых и смещённых поверхностей используйте дифференциальный первый порядок");
+        if (surface.coordinates.mode != CoordinateMode::None || surface.profile != SurfaceProfile::Standard)
+            throw std::invalid_argument("Для локальных и неосесимметричных поверхностей используйте дифференциальный первый порядок");
         const double before = n;
         const int incomingDirection = direction;
         if (surface.kind == SurfaceKind::Mirror) {
@@ -664,15 +681,30 @@ Paraxial paraxial(const SequentialSystem& s, const Catalog& cat, double w) {
             n = direction * cat.get(surface.material).index(w);
         }
         const double power = surface.idealFocalLength != 0 ? std::abs(n) / surface.idealFocalLength
-            : surface.radius == 0 ? 0 : (n - before) / (surface.radius * (autoReflectAxis(s) ? incomingDirection : 1));
+            : surface.radius == 0 ? 0 : (n - before) / (surface.radius * (automaticAxis ? incomingDirection : 1));
         C -= power * A;
         D -= power * B;
         if (i + 1 < s.surfaces.size()) {
-            const double gap = autoReflectAxis(s) && direction < 0 ? -std::abs(surface.thickness) : surface.thickness;
+            const double gap = automaticAxis && direction < 0 ? -std::abs(surface.thickness) : surface.thickness;
             A += (gap / n) * C;
             B += (gap / n) * D;
         }
     }
+    return transfer;
+}
+}
+
+std::array<double, 4> paraxialTransferToSurface(const SequentialSystem& s, const Catalog& cat, double w, size_t surface) {
+    if (surface >= s.surfaces.size()) throw std::out_of_range("Параксиальная плоскость не существует");
+    if (!s.solves.empty()) return paraxialTransferToSurface(resolvedSystem(s, cat), cat, w, surface);
+    const auto [A, B, C, D, n] = centeredTransfer(s, cat, w, surface);
+    return {A, B, C, D};
+}
+
+Paraxial paraxial(const SequentialSystem& s, const Catalog& cat, double w) {
+    if (!s.solves.empty()) return paraxial(resolvedSystem(s, cat), cat, w);
+    if(hasCoordinates(s) || hasAnamorphicSurfaces(s))throw std::invalid_argument("Для локальных/неосесимметричных систем используйте дифференциальный первый порядок");
+    const auto [A, B, C, D, n] = centeredTransfer(s, cat, w, s.surfaces.size());
     if (std::abs(C) < 1e-14)
         throw std::invalid_argument("Афокальная система: фокусное расстояние не определено");
     const double efl = -std::abs(n) / C;

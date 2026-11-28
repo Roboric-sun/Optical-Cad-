@@ -105,6 +105,43 @@ int main(int argc,char** argv) {
               "Coating import produces an explicit warning");
         changed=bytes;changed.replace("ENPD 10","FLOA");
         near(importZemax(changed).system.pupilDiameter,25,1e-12,"FLOA uses physical stop diameter");
+        const auto floating = importZemax(R"(MODE SEQ
+UNIT MM
+FLOA
+FTYP 0 0 1 1 0 0 0
+XFLN 0
+YFLN 0
+FWGN 1
+WAVM 1 .55 1
+PWAV 1
+SURF 0
+TYPE STANDARD
+CURV 0
+DISZ INFINITY
+DIAM 0
+SURF 1
+TYPE PARAXIAL
+PARM 1 100
+CURV 0
+DISZ 50
+DIAM 30
+SURF 2
+STOP
+TYPE STANDARD
+CURV 0
+DISZ 50
+DIAM 5
+SURF 3
+TYPE STANDARD
+CURV 0
+DISZ 0
+DIAM 0
+)");
+        near(floating.system.pupilDiameter, 20, 1e-12, "FLOA includes paraxial power before STOP");
+        const auto edge = trace(floating.system, floating.catalog,
+            pupilRay(floating.system, floating.catalog, {}, .55, 0, 1), false, floating.system.stop, false);
+        check(edge.status == TraceStatus::Complete, "FLOA marginal ray reaches STOP");
+        near(edge.exitPoint.y, 5, 1e-12, "FLOA entrance diameter reaches the physical stop edge");
         changed=bytes;changed.replace("TOL\nTOFF 0 0 0 0 0 0 0","TOL TOFF 0 0 0 0 0 0 0");
         check(importZemax(changed).system.surfaces.size()==2,"Zemax 13 compound tolerance header accepted");
         changed.replace("TOL TOFF 0 0 0 0 0 0 0","TOL TOFF 0 0 1 0 0 0 0");
@@ -176,6 +213,23 @@ int main(int argc,char** argv) {
         });
         check(measured != section.samples.end(), "A plane before STOP retains the full system launch aperture");
         near(measured->image.y, expectedHeight, 1e-12, "Intermediate spot is projected onto the following nominal plane");
+
+        auto tilted = imported.system;
+        tilted.objectDistance = 50;
+        tilted.fieldType = FieldType::ObjectHeight;
+        tilted.fields = {{0, 10, 1}};
+        tilted.objectTilt = {-45, 0, 0};
+        tilted.imageTilt = {30, 0, 0};
+        const auto launch = pupilRay(tilted, imported.catalog, tilted.fields[0], primary, 0, 0);
+        near(launch.origin.y, 10, 1e-12, "Tilted object preserves the projected field coordinate");
+        near(launch.origin.z, -60, 1e-12, "Tilted object uses the signed plane sag");
+        const auto tippedRay = trace(tilted, imported.catalog, launch, true, SIZE_MAX, false);
+        check(tippedRay.status == TraceStatus::Complete, "Ray intersects the tilted image physically");
+        const auto tiltedSpot = spot(tilted, imported.catalog, tilted.fields[0], 9);
+        check(tiltedSpot.chiefImage.has_value(), "Tilted spot reports a primary chief reference");
+        near(tiltedSpot.chiefImage->y, tippedRay.image.y, 1e-12, "Tilted spot uses projected image XY");
+        near(tippedRay.image.z - sequentialFrames(tilted).image.position.z,
+             tippedRay.image.y * std::tan(30 * deg), 1e-12, "Physical tilted-plane intersection remains unchanged");
 
         const auto binocular = porroBinocularProject(64,8);
         validateProject(binocular);

@@ -273,6 +273,7 @@ QJsonObject executeRequest(const QJsonObject& request) {
         const auto frames=sequentialFrames(s,c);result["image_origin_world_mm"]=vector(frames.image.position);
         if (s.afocalImageSpace) result["image_z_mm"] = frames.image.position.z;
         result["spot_coordinates"] = s.afocalImageSpace ? "output angles" :
+                                     s.imageTilt.norm2() != 0 ? "projected image XY" :
                                      hasCoordinates(s) ? "local image plane" : "world XY";
         QJsonObject indices;
         for(const auto& surface:s.surfaces) indices[QString::fromStdString(surface.material)]=c.get(surface.material).index(s.wavelengths[s.primary].um);
@@ -381,6 +382,8 @@ QJsonObject executeRequest(const QJsonObject& request) {
                 sample.remove("image_mm");
                 sample.remove("image_local_mm");
                 sample["exit_direction_local"] = vector(localFrames.image.inverseRotate(path.exitDirection));
+            } else if (system.imageTilt.norm2() != 0 && path.status == TraceStatus::Complete) {
+                sample["image_reference_mm"] = vector(localFrames.imageReference.local(path.image));
             }
             rays.append(sample);
         }

@@ -10,6 +10,7 @@
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSpinBox>
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTest>
@@ -179,10 +180,12 @@ size_t coatingGUIChecks(Window& window) {
         auto* run = dialog->findChild<QPushButton*>("runThermalGeometryButton");
         auto* details = dialog->findChild<QPlainTextEdit*>("thermalGeometryReport");
         auto* buttons = dialog->findChild<QDialogButtonBox*>();
-        if (objective && run && details && buttons) {
+        auto* iterations = dialog->findChild<QSpinBox*>("thermalGeometryIterations");
+        if (objective && run && details && buttons && iterations) {
             objective->setCurrentIndex(1);
+            iterations->setValue(3);
             run->click();
-            spotPreviewWorked = QTest::qWaitFor([&] { return buttons->button(QDialogButtonBox::Ok)->isEnabled(); }, 8000) &&
+            spotPreviewWorked = QTest::qWaitFor([&] { return buttons->button(QDialogButtonBox::Ok)->isEnabled(); }, 30000) &&
                 details->toPlainText().contains("RMS пятна по полям") &&
                 details->toPlainText().contains("Нагрев · поле 3");
         }

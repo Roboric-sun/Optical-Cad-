@@ -322,3 +322,69 @@ with tempfile.TemporaryDirectory() as location:
     telescope.save(saved)
     assert Project.load(saved, executable=binary).data == telescope.data
 print("Angular optimization, output units, and format 19 round-trip passed")
+
+def rejected(call, message):
+    try:
+        call()
+    except OpticalCADError as error:
+        assert message in str(error), str(error)
+    else:
+        raise AssertionError("Expected calculation or validation to reject the input")
+
+audit = Project.load(root / "examples/singlet.optcad", executable=binary)
+audit.system["wavelengths"] = [[.5875618, 1.0]]
+audit.system["primary"] = 0
+reference = audit.analyze(pupil_grid=9)["fields"][0]
+for weight in (1e-305, 1e307):
+    audit.system["wavelengths"][0][1] = weight
+    result = audit.analyze(pupil_grid=9)["fields"][0]
+    assert result["spot_status"] == "ok"
+    assert math.isclose(result["rms_mm"], reference["rms_mm"], rel_tol=1e-13)
+audit.system["wavelengths"][0][1] = 1
+
+audit.data["version"] = 15
+audit.system["surfaces"][0]["coating"] = {
+    "layers": [{"material": "FUSED_SILICA", "thicknessNm": 100, "extinction": 0}]
+}
+audit.set_thermal_study([("Reference", 20, 101.325, 1), ("Warm", 45, 101.325, 1)])
+spot = audit.analyze(pupil_grid=9)["fields"][0]
+thermal = audit.optimize_thermal_geometry(objective="spot_rms", pupil_grid=9, iterations=1, apply=False)
+assert math.isclose(thermal["fields"][0]["before_rms_spot_um"], spot["rms_mm"] * 1000, rel_tol=1e-10)
+
+audit.system["surfaces"][-1]["thickness"] = .1
+audit.system["defocus"] = 0
+audit.set_thermal_study([("Hot", 60, 101.325, 1)], air_gap_ppm_k=0, sensor_motion_um_per_k=-10,
+                        minimum_motion_um_per_k=-10, maximum_motion_um_per_k=-10)
+before = json.dumps(audit.data, sort_keys=True)
+rejected(audit.fit_thermal_compensation, "Экран пересекает")
+assert json.dumps(audit.data, sort_keys=True) == before
+audit.set_thermal_study([("Hot", 60, 101.325, 1)], air_gap_ppm_k=0, sensor_motion_um_per_k=0,
+                        minimum_motion_um_per_k=-10, maximum_motion_um_per_k=0)
+assert -2.5 <= audit.fit_thermal_compensation()["after_motion_um_per_k"] <= 0
+
+incompatible = Project.load(root / "examples/dls_focus.optcad", executable=binary)
+incompatible.data["version"] = 19
+incompatible.system["afocalImageSpace"] = True
+rejected(incompatible.validate, "афокальном")
+with tempfile.TemporaryDirectory() as location:
+    filename = Path(location) / "invalid.optcad"
+    rejected(lambda: incompatible.save(filename), "афокальном")
+    assert not filename.exists()
+
+tir = Project.load(root / "examples/singlet.optcad", executable=binary)
+tir.data["version"] = 14
+tir.system.update(fields=[[0, 0, 1]], pupilDiameter=9.408, rayAiming=1)
+tir.system["surfaces"][0].update(radius=12, thickness=10, material="N-SF66")
+tir.system["surfaces"][1].update(radius=-8, thickness=15)
+field = tir.analyze(pupil_grid=33)["fields"][0]
+assert field["spot_status"] == "trace_failed" and .85 <= field["survived"] / field["launched"] < .9
+tir.data["optimization"] = {
+    "variables": [{"parameter": 7, "surface": 0, "lower": -1, "upper": 1, "step": .1}],
+    "operands": [{"kind": 0, "field": 0, "target": 0, "scale": 1, "weight": 1,
+                  "frequency": 50, "surface": 0, "height": 1}],
+    "iterations": 1, "pupilGrid": 33, "minimumThroughput": .85,
+    "refocus": False, "algorithm": 1, "starts": 1, "allFieldsFocus": False,
+}
+rejected(tir.analyze_configurations, "Недостоверное пятно")
+rejected(tir.optimize, "Недостоверное пятно")
+print("1.9 audit: spectral scale, coating, screen motion, plan validation and unreliable spot merit passed")

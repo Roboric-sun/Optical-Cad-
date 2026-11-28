@@ -88,6 +88,13 @@ static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid, s
         throw std::invalid_argument("Pupil grid out of range");
     const auto angles = angularField(sys,cat,field);
     const bool intermediate = through < sys.surfaces.size()-1;
+    const auto spotPoint = [&](const RayTrace& path) {
+        if (!intermediate && !angularOutput && sys.imageTilt.norm2() != 0) {
+            const auto projected = geometry.frames.imageReference.local(path.image);
+            return Vec3{projected.x, projected.y, 0};
+        }
+        return geometry.local || intermediate ? path.imageLocal : path.image;
+    };
     const auto traceSample = [&](Ray ray, bool aperture) {
         auto path = geometry.trace(ray, !intermediate && !angularOutput, through, aperture);
         if (angularOutput && path.status == TraceStatus::Complete) {
@@ -112,6 +119,10 @@ static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid, s
         return path;
     };
     Spot out;
+    const auto strongest = std::max_element(sys.wavelengths.begin(), sys.wavelengths.end(),
+        [](const auto& a, const auto& b) { return a.weight < b.weight; });
+    if (strongest != sys.wavelengths.end() && (strongest->weight > 1e100 || strongest->weight < 1e-100))
+        out.wavelengthWeightScale = strongest->weight;
     double total = 0;
     const auto recordFailure = [&](TraceStatus status) {
         if (status == TraceStatus::Miss) ++out.missed;
@@ -122,7 +133,7 @@ static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid, s
         const auto chief = traceSample(geometry.aim(angles,wave.um,0,0), false);
         out.chiefFailed |= chief.status != TraceStatus::Complete;
         if (wave.um == sys.wavelengths[sys.primary].um && chief.status == TraceStatus::Complete)
-            out.chiefImage = geometry.local || intermediate ? chief.imageLocal : chief.image;
+            out.chiefImage = spotPoint(chief);
         for (int iy = 0; iy < grid; ++iy)
             for (int ix = 0; ix < grid; ++ix) {
                 double px = 2.0 * ix / (grid - 1) - 1, py = 2.0 * iy / (grid - 1) - 1;
@@ -134,13 +145,15 @@ static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid, s
                     recordFailure(t.status);
                     continue;
                 }
-                double p = t.power * wave.weight;
-                const auto image=geometry.local || intermediate ? t.imageLocal : t.image;
+                double p = t.power * (wave.weight / out.wavelengthWeightScale);
+                const auto image = spotPoint(t);
                 out.samples.push_back({px, py, wave.um, image, p});
                 out.centroid = out.centroid + image * p;
                 total += p;
             }
     }
+    if (!std::isfinite(total) || !finite(out.centroid))
+        throw std::overflow_error("Переполнение при накоплении мощности или центра пятна");
     if (total <= 0) {
         out.rms = out.maxRadius = std::numeric_limits<double>::quiet_NaN();
         out.centroid = {out.rms, out.rms, out.rms};
@@ -153,6 +166,8 @@ static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid, s
         out.maxRadius = std::max(out.maxRadius, r);
     }
     out.rms = sqrt(out.rms / total);
+    if (!std::isfinite(out.rms) || !std::isfinite(out.maxRadius))
+        throw std::overflow_error("Размер пятна вышел за численный диапазон");
     return out;
 }
 Spot spot(const SequentialSystem& sys, const Catalog& cat, Field field, int grid) {
@@ -553,7 +568,7 @@ OptimizationResult optimizeRadii(SequentialSystem& system, const Catalog& c, siz
             double val = 0, weights = 0;
             for (auto f : candidate.fields) {
                 auto sp = spot(candidate, c, f, 9);
-                if (!std::isfinite(sp.rms) || sp.samples.size() < sp.launched * 0.9)
+                if (sp.traceFailed() || !std::isfinite(sp.rms) || sp.samples.size() < sp.launched * 0.9)
                     return 1e9;
                 val += f.weight * sp.rms * sp.rms;
                 weights += f.weight;

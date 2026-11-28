@@ -162,7 +162,10 @@ bool hasAdvancedApertures(const SequentialSystem&);
 bool usesAdvancedSurfaces(const SequentialSystem&);
 bool usesPhysicalStop(const SequentialSystem&);
 bool insideSurfaceAperture(const Surface&,double x,double y);
-struct SequentialFrames {std::vector<RigidFrame> nominal, surfaces; RigidFrame image;};
+struct SequentialFrames {
+    std::vector<RigidFrame> nominal, surfaces;
+    RigidFrame image, imageReference; // intersection plane and its untilted coordinate axes
+};
 SequentialFrames sequentialFrames(const SequentialSystem&); // resolved scalar geometry
 SequentialFrames sequentialFrames(const SequentialSystem&, const Catalog&);
 struct DifferentialFirstOrder {
@@ -231,6 +234,9 @@ struct Paraxial {
     std::array<double, 4> matrix{};
 };
 Paraxial paraxial(const SequentialSystem&, const Catalog&, double wavelength);
+// From the first vertex to just before the selected surface, in (height, n*slope).
+std::array<double, 4> paraxialTransferToSurface(const SequentialSystem&, const Catalog&,
+                                               double wavelength, size_t surface);
 enum class ApertureType { EntranceDiameter, FNumber, ObjectNA, ImageNA };
 // Convert a specification to the EPD stored in the model. NA = n sin(theta);
 // ray slopes are propagated with the primary-wave reduced-angle ABCD matrix.
@@ -251,6 +257,7 @@ struct Spot {
     size_t launched = 0;
     size_t missed = 0, totalInternalReflection = 0, invalid = 0;
     bool chiefFailed = false;
+    double wavelengthWeightScale = 1; // sample powers are divided by this common scale
     bool traceFailed() const {
         return chiefFailed || (launched && missed + totalInternalReflection + invalid > launched / 10);
     }
@@ -353,7 +360,7 @@ struct OptimizationPlan {
     OptimizationAlgorithm algorithm = OptimizationAlgorithm::Coordinate; // legacy files retain their method
     size_t starts = 1; // deterministic starts, including the current system
     bool allFieldsFocus = false; // when refocus is enabled
-    std::vector<std::string> validate(const SequentialSystem&) const;
+    std::vector<std::string> validate(const SequentialSystem&, bool changingGeometry = true) const;
 };
 struct MeritEvaluation {
     double score = 0; // dimensionless weighted RMS of (value-target)/scale

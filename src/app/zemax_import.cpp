@@ -34,14 +34,8 @@ struct Row {
 // is at the paraxial entrance pupil; transfer it through the pre-stop ABCD.
 double pupilScale(const SequentialSystem& s, const Catalog& c) {
     if (s.objectDistance == 0) return 1;
-    double A=1,B=0,C=0,D=1,n=1;
-    for (size_t i=0;i<s.stop;++i) {
-        const auto& a=s.surfaces[i];
-        const double next=c.get(a.material).index(s.wavelengths[s.primary].um);
-        const double power=a.radius==0?0:(next-n)/a.radius;
-        C-=power*A; D-=power*B; n=next;
-        A+=a.thickness/n*C; B+=a.thickness/n*D;
-    }
+    const auto transfer = paraxialTransferToSurface(s, c, s.wavelengths[s.primary].um, s.stop);
+    const double A = transfer[0], B = transfer[1];
     if (std::abs(A)<1e-12 || std::abs(A+B/s.objectDistance)<1e-12)
         fail("входной зрачок в особом сопряжении");
     return std::abs(A/(A+B/s.objectDistance));
@@ -435,14 +429,10 @@ Project importZemax(const QByteArray& bytes, const Catalog& catalog) {
         s.pupilDiameter=std::abs(efl)/fNumber;
     }
     if(floatByStop) {
-        double A=1,B=0,C=0,D=1,n=1;
-        for(size_t i=0;i<s.stop;++i) {
-            const auto& a=s.surfaces[i];const double next=p.catalog.get(a.material).index(s.wavelengths[s.primary].um);
-            const double power=a.radius==0?0:(next-n)/a.radius;
-            C-=power*A;D-=power*B;n=next;A+=a.thickness/n*C;B+=a.thickness/n*D;
-        }
-        const double magnification=std::abs(A+(s.objectDistance>0?B/s.objectDistance:0));
-        if(magnification<1e-12)fail("FLOA: диафрагма в особом сопряжении зрачка");
+        const auto transfer = paraxialTransferToSurface(s, p.catalog, s.wavelengths[s.primary].um, s.stop);
+        const double magnification = std::abs(transfer[0] + (s.objectDistance > 0 ? transfer[1] / s.objectDistance : 0));
+        if (!std::isfinite(magnification) || magnification < 1e-12)
+            fail("FLOA: диафрагма в особом сопряжении зрачка");
         const auto& apertureSurface = s.surfaces.at(s.stop);
         s.pupilDiameter = 2 * (apertureSurface.clearRadius > 0 ? apertureSurface.clearRadius : apertureSurface.semiDiameter) / magnification;
         warn("FLOA преобразована в фиксированный диаметр зрачка на первичной длине волны; это определение не пересчитывается автоматически после изменения схемы.");

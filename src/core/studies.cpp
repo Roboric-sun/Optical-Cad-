@@ -418,7 +418,6 @@ OptimizationResult optimizeConfigurations(OpticalDesign& base, std::vector<Confi
                                           std::function<bool(size_t, size_t, double)> progress) {
     require(validateConfigurations(base, configs));
     require(p.validate(base.system));
-    detail::validateMeritDomain(base.system, p, true);
     if (p.refocus || p.starts != 1)
         throw std::invalid_argument("Для общей оптимизации задайте явные дефокусы, выключите "
                                     "автофокус и выберите один старт");

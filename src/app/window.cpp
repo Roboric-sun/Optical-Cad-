@@ -2704,11 +2704,11 @@ void Window::parameters() {
                     "NA изображения в выходной среде"});
     if(usesPhysicalStop(s)){type->setItemText(0,"Диаметр физического STOP, мм");type->setEnabled(false);}
     form->addRow("Апертура", type);
-    auto* aperture = spin(s.pupilDiameter, .0001, 100000);
+    auto* aperture = spin(s.pupilDiameter, 0, 100000, 17);
     form->addRow("Значение", aperture);
-    auto* distance = spin(s.objectDistance, 0, 1e8);
+    auto* distance = spin(s.objectDistance, 0, std::max(1e8, s.objectDistance), 17);
     form->addRow("Расстояние объекта, мм (0 = ∞)", distance);
-    auto* defocus = spin(s.defocus, -10000, 10000);
+    auto* defocus = spin(s.defocus, std::min(-10000., s.defocus), std::max(10000., s.defocus), 17);
     form->addRow("Дефокус, мм", defocus);
     auto* afocal = new QCheckBox("Афокальное пространство · анализ по выходным углам");
     afocal->setObjectName("parameterAfocalOutput");
@@ -2719,8 +2719,9 @@ void Window::parameters() {
     aiming->setCurrentIndex(int(s.rayAiming));
     if (usesPhysicalStop(s)) aiming->setEnabled(false);
     form->addRow("Наведение лучей", aiming);
+    const double initialAperture = aperture->value(), initialDistance = distance->value(), initialDefocus = defocus->value();
     auto* grid = integerSpin(s.pupilGrid, 3, 65);
-    form->addRow("Сетка зрачка (нечётное число)", grid);
+    form->addRow("Сетка зрачка", grid);
     auto* fields = new QTextEdit; fields->setObjectName("parameterFields");
     fields->setFixedHeight(95);
     QString fs;
@@ -2738,7 +2739,7 @@ void Window::parameters() {
     waves->setFixedHeight(95);
     QString ws;
     for (auto w : s.wavelengths)
-        ws += QString("%1 %2\n").arg(w.um, 0, 'g', 10).arg(w.weight);
+        ws += QString("%1 %2\n").arg(w.um, 0, 'g', 17).arg(w.weight, 0, 'g', 17);
     waves->setPlainText(ws);
     form->addRow("Волны: λ, мкм и вес", waves);
     auto* primary = integerSpin(s.primary + 1, 1, 20);
@@ -2754,11 +2755,11 @@ void Window::parameters() {
             auto candidate = s;
             candidate.name = name->text().toStdString();
             candidate.fieldType = FieldType(fieldType->currentIndex());
-            candidate.objectDistance = distance->value();
-            candidate.defocus = defocus->value();
+            candidate.objectDistance = distance->value() == initialDistance ? s.objectDistance : distance->value();
+            candidate.defocus = defocus->value() == initialDefocus ? s.defocus : defocus->value();
             candidate.afocalImageSpace = afocal->isChecked();
             if (candidate.afocalImageSpace) candidate.virtualImage = false;
-            candidate.pupilGrid = grid->value() | 1;
+            candidate.pupilGrid = grid->value();
             candidate.rayAiming = RayAiming(aiming->currentIndex());
             candidate.fields.clear();
             candidate.wavelengths.clear();
@@ -2792,8 +2793,9 @@ void Window::parameters() {
                 candidate.wavelengths.push_back({w, weight});
             }
             candidate.primary = primary->value() - 1;
-            candidate.pupilDiameter = apertureDiameter(candidate, project_.catalog,
-                ApertureType(type->currentIndex()), aperture->value());
+            if (type->currentIndex() != 0 || aperture->value() != initialAperture)
+                candidate.pupilDiameter = apertureDiameter(candidate, project_.catalog,
+                    ApertureType(type->currentIndex()), aperture->value());
             applySolves(candidate, project_.catalog);
             auto edited = project_;
             edited.system = std::move(candidate);
@@ -2802,6 +2804,16 @@ void Window::parameters() {
                     return o.field >= 0 && size_t(o.field) >= edited.system.fields.size();
                 });
                 if (edited.optimization->operands.empty()) edited.optimization.reset();
+            }
+            if (edited.optimization && edited.system.afocalImageSpace != s.afocalImageSpace) {
+                const auto problems = edited.optimization->validate(edited.system);
+                if (!problems.empty()) {
+                    const auto answer = QMessageBox::question(&dialog, "План оптимизации и новый режим",
+                        str(problems.front()) + "\n\nПрименить новый режим и сбросить план оптимизации?",
+                        QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+                    if (answer != QMessageBox::Yes) return;
+                    edited.optimization.reset();
+                }
             }
             validateProject(edited);
             checkpoint();

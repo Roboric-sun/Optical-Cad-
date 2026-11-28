@@ -31,6 +31,22 @@ size_t auditGUIChecks(Window& w) {
             .toArray()[0]
             .toObject();
     };
+    Project precise;
+    precise.system.pupilDiameter = 10.123456789;
+    precise.system.objectDistance = 123.123456789;
+    precise.system.defocus = .000047;
+    precise.system.pupilGrid = 16;
+    precise.system.wavelengths[0] = {.486132712345678, .12345678912345};
+    w.setProject(precise);
+    QTimer::singleShot(0, &w, [] {
+        if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget()))
+            dialog->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Ok)->click();
+    });
+    w.findChild<QToolButton*>("parametersButton")->click();
+    const auto opticalPart = [](const Project& project) {
+        return QJsonDocument::fromJson(serializeProject(project)).object().value("sequential");
+    };
+    check(opticalPart(w.project()) == opticalPart(precise), "Applying untouched parameters preserves exact optical values");
     auto xy = freeformProject();
     xy.system.fields = {{std::atan(.01) / deg, 0, 1}};
     xy.system.surfaces[0].xySag = {};

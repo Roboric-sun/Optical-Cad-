@@ -102,6 +102,7 @@ std::optional<Project> editThermalGeometry(QWidget* parent, const Project& proje
     auto* tolerance = new QLineEdit(decimal(defaults.eflToleranceMm));
     tolerance->setObjectName("thermalEflToleranceEdit");
     auto* iterations = new QSpinBox;
+    iterations->setObjectName("thermalGeometryIterations");
     iterations->setRange(1, 100);
     iterations->setValue(int(defaults.iterations));
     auto* fit = new QCheckBox("Подбирать также тепловое перемещение экрана");

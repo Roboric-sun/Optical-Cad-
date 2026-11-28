@@ -62,7 +62,10 @@ SequentialFrames sequentialFrames(const SequentialSystem& s) {
         axis.position=axis.world({0,0,automatic && reflected ? std::abs(a.thickness) : a.thickness});
         if(!finite(axis.position))throw std::invalid_argument("Переполнение координат поверхности");
     }
-    axis.position=axis.world({0,0,s.defocus});if(!finite(axis.position))throw std::invalid_argument("Переполнение положения изображения");out.image=axis.compose(RigidFrame::fromPose({{},s.imageTilt}));
+    axis.position = axis.world({0, 0, s.defocus});
+    if (!finite(axis.position)) throw std::invalid_argument("Переполнение положения изображения");
+    out.imageReference = axis;
+    out.image = axis.compose(RigidFrame::fromPose({{}, s.imageTilt}));
     return out;
 }
 DifferentialFirstOrder differentialFirstOrder(const SequentialSystem& source,const Catalog& c,double wavelength,double step) {
