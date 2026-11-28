@@ -35,7 +35,8 @@ struct Results {
     int field = 0, selected = -1, detector = 0;
     QSet<int> hidden;
     size_t displayRays = 80;
-    int layoutRays = 13;
+    int layoutRays = 13, layoutStart = 0, layoutEnd = 0;
+    bool onlySelectedLayoutField = false;
 };
 std::shared_ptr<Results> sequentialAnalysis(Project, int, std::shared_ptr<std::atomic<bool>>);
 QString viewName(View);
@@ -48,9 +49,12 @@ class PlotWidget : public QWidget {
   public:
     explicit PlotWidget(View, QWidget* parent = nullptr);
     View view;
+    bool independent = false;
     bool logarithmic = false, grid = true;
     bool officePresentation = false;
     int layoutProjection=0; // ZY, ZX, XY
+    double markerRadius = 2, lineWidth = 1.6;
+    bool spotInMillimeters = false;
     double zoom = 1, yaw = 30, pitch = 20;
     double zoomX = 1, zoomY = 1, panX = 0, panY = 0;
     struct AxisView {

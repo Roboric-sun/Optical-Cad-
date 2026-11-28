@@ -1,4 +1,6 @@
 #include "optics/model.hpp"
+#include <limits>
+#include <locale>
 #include <sstream>
 
 namespace optics {
@@ -36,6 +38,28 @@ double Material::index(double w) const {
     const double B = (nd - 1) / vd / (1 / (f * f) - 1 / (cw * cw));
     return shifted(nd + B * (1 / (w * w) - 1 / (d * d)));
 }
+double Material::absorptionPerMm(double wavelength) const {
+    const auto& curve = data.transmission;
+    if (curve.empty()) return 0;
+    if (!std::isfinite(wavelength) || wavelength < curve.front().wavelengthUm ||
+        wavelength > curve.back().wavelengthUm)
+        throw std::invalid_argument("Длина волны вне таблицы внутреннего пропускания: " + name);
+    const auto upper = std::lower_bound(curve.begin(), curve.end(), wavelength,
+        [](const InternalTransmission& row, double lambda) { return row.wavelengthUm < lambda; });
+    auto absorption = [](const InternalTransmission& row) {
+        return row.transmission == 0 ? std::numeric_limits<double>::infinity()
+                                    : -std::log(row.transmission) / row.thicknessMm;
+    };
+    const double b = absorption(*upper);
+    if (upper->wavelengthUm == wavelength) return b;
+    const auto& lower = *std::prev(upper);
+    const double a = absorption(lower), base = std::min(a, b);
+    if (std::isinf(base)) return base;
+    const double t = (wavelength - lower.wavelengthUm) / (upper->wavelengthUm - lower.wavelengthUm);
+    // Interpolate transmission normalized to 1 mm, with stable scaling for
+    // opaque endpoints. Convert back to an absorption coefficient for ray paths.
+    return std::max(0., base - std::log(std::lerp(std::exp(base - a), std::exp(base - b), t)));
+}
 Catalog::Catalog() {
     materials = {Material{},
                  {"FUSED_SILICA",
@@ -69,6 +93,29 @@ void Catalog::add(Material m) {
             throw std::invalid_argument("Invalid Sellmeier coefficient");
     for (double x : m.schott)
         if (!std::isfinite(x)) throw std::invalid_argument("Invalid Schott coefficient");
+    const auto& data = m.data;
+    if (data.origin.source.size() > 1024 ||
+        (!data.origin.sha256.empty() && (data.origin.sha256.size() != 64 ||
+         data.origin.sha256.find_first_not_of("0123456789abcdef") != std::string::npos)))
+        throw std::invalid_argument("Некорректный источник или контрольная сумма каталога");
+    if (data.thermal) {
+        const auto& t = *data.thermal;
+        for (double value : {t.d0, t.d1, t.d2, t.e0, t.e1, t.lambdaTk, t.referenceC})
+            if (!std::isfinite(value)) throw std::invalid_argument("Некорректные коэффициенты TD: " + m.name);
+    }
+    if (data.expansionPpm && !std::isfinite(*data.expansionPpm))
+        throw std::invalid_argument("Некорректный ТКЛР: " + m.name);
+    if (data.transmission.size() > maximumTransmissionPoints)
+        throw std::invalid_argument("Не более 100 точек внутреннего пропускания");
+    double previous = 0;
+    for (const auto& row : data.transmission) {
+        if (!std::isfinite(row.wavelengthUm) || row.wavelengthUm <= previous ||
+            !std::isfinite(row.transmission) || row.transmission < 0 || row.transmission > 1 ||
+            !std::isfinite(row.thicknessMm) || row.thicknessMm <= 0 ||
+            (row.transmission > 0 && !std::isfinite(std::log(row.transmission) / row.thicknessMm)))
+            throw std::invalid_argument("Некорректная точка внутреннего пропускания: " + m.name);
+        previous = row.wavelengthUm;
+    }
     for (double w : {m.minWavelength, (m.minWavelength + m.maxWavelength) / 2, m.maxWavelength})
         m.index(w);
     for (auto& v : materials)
@@ -76,9 +123,11 @@ void Catalog::add(Material m) {
             v = m;
             return;
         }
+    if (materials.size() >= maximumCatalogMaterials)
+        throw std::invalid_argument("В каталоге допускается не более 10000 материалов");
     materials.push_back(m);
 }
-void Catalog::importAGF(const std::string& text) {
+void Catalog::importAGF(const std::string& text, const MaterialOrigin& origin) {
     Catalog staged = *this;
     std::istringstream in(text);
     std::string line;
@@ -91,12 +140,14 @@ void Catalog::importAGF(const std::string& text) {
             return;
         if (!coefficients)
             throw std::invalid_argument("Missing AGF CD record");
+        m.data.origin = origin;
         staged.add(m);
         ++count;
         pending = false;
     };
     while (std::getline(in, line)) {
         std::istringstream row(line);
+        row.imbue(std::locale::classic());
         std::string tag;
         row >> tag;
         if (tag == "NM") {
@@ -120,6 +171,34 @@ void Catalog::importAGF(const std::string& text) {
         } else if (tag == "LD" && pending) {
             if (!(row >> m.minWavelength >> m.maxWavelength))
                 throw std::invalid_argument("Invalid AGF LD record");
+        } else if (tag == "TD" && pending) {
+            ThermalIndexData thermal;
+            if (!(row >> thermal.d0 >> thermal.d1 >> thermal.d2 >> thermal.e0 >> thermal.e1 >>
+                  thermal.lambdaTk >> thermal.referenceC))
+                throw std::invalid_argument("Некорректная строка AGF TD: " + m.name);
+            m.data.thermal = thermal;
+        } else if (tag == "ED" && pending) {
+            double expansion, highTemperatureExpansion, density, partialDispersion;
+            if (!(row >> expansion >> highTemperatureExpansion >> density >> partialDispersion))
+                throw std::invalid_argument("Некорректная строка AGF ED: " + m.name);
+            double ignore = 0;
+            if (row >> std::ws && !row.eof() && (!(row >> ignore) || (ignore != 0 && ignore != 1)))
+                throw std::invalid_argument("Некорректный признак расширения AGF ED: " + m.name);
+            m.data.expansionPpm = expansion;
+            m.data.ignoreExpansion = ignore != 0;
+        } else if (tag == "IT" && pending) {
+            InternalTransmission point;
+            if (!(row >> point.wavelengthUm >> point.transmission >> point.thicknessMm))
+                throw std::invalid_argument("Некорректная строка AGF IT: " + m.name);
+            auto& curve = m.data.transmission;
+            if (!curve.empty() && curve.back().wavelengthUm == point.wavelengthUm) {
+                if (curve.back().transmission != point.transmission || curve.back().thicknessMm != point.thicknessMm)
+                    throw std::invalid_argument("Противоречивые точки AGF IT на одной длине волны: " + m.name);
+                continue;
+            }
+            if (curve.size() == maximumTransmissionPoints)
+                throw std::invalid_argument("Не более 100 точек AGF IT: " + m.name);
+            curve.push_back(point);
         }
     }
     finish();

@@ -17,7 +17,8 @@ std::vector<double> clearSemiDiameters(const SequentialSystem& s) {
     // an outer annulus disconnected from the axial optical volume.
     for (size_t i = 0; i + 1 < s.surfaces.size(); ++i) {
         const auto& a = s.surfaces[i]; const auto& b = s.surfaces[i + 1];
-        if (a.kind != SurfaceKind::Refract || b.kind != SurfaceKind::Refract ||
+        if (!a.clipSemiDiameter || !b.clipSemiDiameter ||
+            a.kind != SurfaceKind::Refract || b.kind != SurfaceKind::Refract ||
             a.decenter.norm2() != 0 || b.decenter.norm2() != 0 ||
             a.tilt.norm2() != 0 || b.tilt.norm2() != 0 ||
             !std::isfinite(a.thickness) || a.thickness < 0) continue;
@@ -57,13 +58,13 @@ std::vector<double> clearSemiDiameters(const SequentialSystem& s) {
         const auto centered=[](const Surface& face) {
             return face.kind!=SurfaceKind::Mirror && face.decenter.norm2()==0 && face.tilt.norm2()==0;
         };
-        if(a.kind!=SurfaceKind::Refract || !centered(a) || !centered(s.surfaces[i+1]))continue;
+        if (!a.clipSemiDiameter || a.kind!=SurfaceKind::Refract || !centered(a) || !centered(s.surfaces[i+1])) continue;
         double inner = radius[i + 1];
         for (size_t j = i + 2; j < s.surfaces.size(); ++j) {
             const auto& b = s.surfaces[j];
             if(!centered(b))break;
             const double outer = std::min(radius[i], radius[j]);
-            if (inner < outer && a.kind == SurfaceKind::Refract && b.kind == SurfaceKind::Refract &&
+            if (b.clipSemiDiameter && inner < outer && a.kind == SurfaceKind::Refract && b.kind == SurfaceKind::Refract &&
                 a.decenter.norm2() == 0 && b.decenter.norm2() == 0 &&
                 a.tilt.norm2() == 0 && b.tilt.norm2() == 0) {
                 auto gap = [&](double y) {return vertices[j]-vertices[i]+sag(b,0,y)-sag(a,0,y);};

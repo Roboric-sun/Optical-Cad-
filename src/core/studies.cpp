@@ -78,29 +78,23 @@ DesignTarget target(const OptimizationVariable& v) {
     throw std::invalid_argument("Совместная оптимизация поддерживает R, толщину, конику, A4…A10 и "
                                 "дефокус; более высокие асферики остаются в обычном DLS");
 }
-struct Cancelled {};
-struct Range {
-    double lower, upper, step;
-};
-struct Search {
-    std::vector<double> x;
-    OptimizationResult result;
-};
-Search search(std::vector<double> x, const std::vector<Range>& ranges, size_t iterations,
+}
+detail::BoundedSearch detail::boundedCoordinateSearch(std::vector<double> x,
+              const std::vector<SearchRange>& ranges, size_t iterations,
               const std::function<double(const std::vector<double>&)>& score,
               const std::function<bool(size_t, size_t, double)>& progress) {
-    Search out;
+    BoundedSearch out;
     out.x = x;
     auto& r = out.result;
     const size_t maximum = 1 + iterations * 4 * x.size();
     auto evaluate = [&](const std::vector<double>& a) {
         if (progress && !progress(r.evaluations, maximum, r.after))
-            throw Cancelled{};
+            throw SearchCancelled{};
         ++r.evaluations;
         try {
             const double v = score(a);
             return std::isfinite(v) ? v : std::numeric_limits<double>::infinity();
-        } catch (const Cancelled&) {
+        } catch (const SearchCancelled&) {
             throw;
         } catch (const std::exception&) {
             return std::numeric_limits<double>::infinity();
@@ -152,16 +146,20 @@ Search search(std::vector<double> x, const std::vector<Range>& ranges, size_t it
         if (!std::isfinite(r.after))
             throw std::runtime_error("Не найдено допустимое состояние");
         if (progress && !progress(r.evaluations, maximum, r.after))
-            throw Cancelled{};
+            throw SearchCancelled{};
         if (r.termination.empty())
             r.termination = "Лимит итераций координатного поиска";
         out.x = x;
-    } catch (const Cancelled&) {
+    } catch (const SearchCancelled&) {
         r.cancelled = true;
         r.termination = "Отмена";
     }
     return out;
 }
+namespace {
+using detail::boundedCoordinateSearch;
+using detail::SearchRange;
+using Cancelled = detail::SearchCancelled;
 std::vector<Configuration> states(const std::vector<Configuration>& configs) {
     return configs.empty() ? std::vector<Configuration>{Configuration{"База", 1, {}, {}}} : configs;
 }
@@ -425,7 +423,7 @@ OptimizationResult optimizeConfigurations(OpticalDesign& base, std::vector<Confi
         DesignTarget target;
     };
     std::vector<Binding> bindings;
-    std::vector<Range> ranges;
+    std::vector<SearchRange> ranges;
     std::vector<double> x;
     std::set<std::pair<int, size_t>> shared;
     for (const auto& v : p.variables) {
@@ -461,7 +459,7 @@ OptimizationResult optimizeConfigurations(OpticalDesign& base, std::vector<Confi
         }
         return std::make_pair(std::move(d), std::move(cs));
     };
-    auto found = search(
+    auto found = boundedCoordinateSearch(
         x, ranges, p.iterations,
         [&](const auto& values) {
             auto [d, cs] = build(values);
@@ -665,11 +663,11 @@ ToleranceReport runTolerances(const OpticalDesign& base, const std::vector<Confi
         sample.after = sample.before;
         sample.afterError = sample.beforeError;
         if (!plan.compensators.empty()) {
-            std::vector<Range> bounds;
+            std::vector<SearchRange> bounds;
             for (const auto& c : plan.compensators)
                 bounds.push_back({c.lower, c.upper, c.step});
             try {
-                auto found = search(
+                auto found = boundedCoordinateSearch(
                     sample.corrections, bounds, plan.compensationIterations,
                     [&](const auto& x) {
                         auto trial = sample;

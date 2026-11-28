@@ -5,10 +5,13 @@ namespace optics {
 bool hasAnamorphicSurfaces(const SequentialSystem& s){return std::any_of(s.surfaces.begin(),s.surfaces.end(),[](const auto& a){return a.profile!=SurfaceProfile::Standard;});}
 bool hasAdvancedApertures(const SequentialSystem& s){return std::any_of(s.surfaces.begin(),s.surfaces.end(),[](const auto& a){return a.aperture.shape!=ApertureShape::Circle || a.aperture.obscuration!=0;});}
 bool usesAdvancedSurfaces(const SequentialSystem& s){return hasAnamorphicSurfaces(s)||hasAdvancedApertures(s);}
-bool usesPhysicalStop(const SequentialSystem& s){return hasCoordinates(s)||hasAnamorphicSurfaces(s);}
+bool usesPhysicalStop(const SequentialSystem& s){return s.rayAiming == RayAiming::Legacy && (hasCoordinates(s)||hasAnamorphicSurfaces(s));}
 bool insideSurfaceAperture(const Surface& s,double x,double y) {
     if(!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(s.semiDiameter)||s.semiDiameter<=0||!std::isfinite(s.aperture.obscuration)||s.aperture.obscuration<0||s.aperture.halfX<=0||s.aperture.halfY<=0)return false;
-    const double r=std::hypot(x,y);if(x*x+y*y>s.semiDiameter*s.semiDiameter+1e-9 || (s.aperture.obscuration>0 && r<s.aperture.obscuration))return false;
+    const double r=std::hypot(x,y);if ((s.clipSemiDiameter && r > s.semiDiameter + 1e-9) ||
+        (s.clearRadius > 0 && r > s.clearRadius + 1e-9) ||
+        (s.aperture.obscuration > 0 && r < s.aperture.obscuration) ||
+        (s.obscurationOuter > 0 && r >= s.obscurationInner && r < s.obscurationOuter)) return false;
     switch(s.aperture.shape) {
     case ApertureShape::Circle:return true;
     case ApertureShape::Ellipse:return std::hypot(x/s.aperture.halfX,y/s.aperture.halfY)<=1+1e-12;

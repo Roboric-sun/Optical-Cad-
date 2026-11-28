@@ -1,5 +1,6 @@
 #include "ready_results.hpp"
 #include "window.hpp"
+#include "analysis_window.hpp"
 #include "number_input.hpp"
 #include <QAction>
 #include <QApplication>
@@ -153,7 +154,11 @@ size_t testerFeedbackGUIChecks(Window& w,const QString& dir) {
     for(auto view : {View::Layout,View::Spot,View::Fan,View::OPD,View::Wavefront,View::PSF,View::MTF,View::RMS,View::Longitudinal,View::FieldCurvature,View::ChromaticFocus,View::GeometricMTF}) {
         PlotWidget plot(view);plot.resize(960,600);plot.setData(readyResults(w));plot.show();plot.grab();
         check(!plot.axisViews().empty(),"Analysis exposes painted axes for interaction");
-        auto first=plot.axisViews().front();wheel(plot,first.rect.center());auto both=plot.axisViews().front();
+        auto first=plot.axisViews().front();
+        if (view == View::Spot)
+            near((first.xmax-first.xmin)/first.rect.width(), (first.ymax-first.ymin)/first.rect.height(),
+                 1e-12, "Spot draws equal physical units per pixel by default");
+        wheel(plot,first.rect.center());auto both=plot.axisViews().front();
         check(both.xmax-both.xmin<first.xmax-first.xmin && both.ymax-both.ymin<first.ymax-first.ymin,"Wheel inside graph zooms both axes");
         wheel(plot,QPointF(both.rect.center().x(),both.rect.bottom()+12));auto x=plot.axisViews().front();
         check(x.xmax-x.xmin<both.xmax-both.xmin,"Wheel on X axis scales X");
@@ -170,6 +175,21 @@ size_t testerFeedbackGUIChecks(Window& w,const QString& dir) {
         near(reset.xmin,first.xmin,1e-9,"Reset restores original horizontal extent");near(reset.ymax,first.ymax,1e-9,"Reset restores original vertical extent");
         if(!dir.isEmpty())plot.grab().save(dir+"/feedback_view_"+QString::number(int(view))+".png");
     }
+    auto* independent = w.findChild<QAction*>("independentAnalysisAction");
+    check(independent != nullptr, "Independent analysis available from plot toolbar");
+    independent->trigger();
+    independent->trigger();
+    QList<AnalysisWindow*> windows;
+    for (auto* dock : w.findChildren<QDockWidget*>())
+        if (auto* analysis = dynamic_cast<AnalysisWindow*>(dock)) windows.append(analysis);
+    check(windows.size() == 2 && windows[0]->plot()->view == windows[1]->plot()->view,
+          "Two analysis windows of the same type coexist");
+    auto* firstField = windows[0]->findChild<QComboBox*>("independentField");
+    auto* secondField = windows[1]->findChild<QComboBox*>("independentField");
+    firstField->setCurrentIndex(firstField->count()-1);
+    check(firstField->currentIndex() != secondField->currentIndex(), "Analysis windows select fields independently");
+    for (auto* dock : windows) dock->close();
+
     auto sceneResults=std::make_shared<Results>();sceneResults->project=eye;
     sceneResults->scene=traceScene(eye.scene,eye.catalog);
     for(const auto& detector : sceneResults->scene->detectors) {

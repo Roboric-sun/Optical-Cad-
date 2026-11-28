@@ -79,7 +79,7 @@ class Window : public QMainWindow {
     size_t revision_ = 0, jobRevision_ = 0;
     bool building_ = false, dirty_ = false;
     int selected_ = 0, field_ = 0;
-    QString path_;
+    QString path_, lastProjectDirectory_;
     QList<QByteArray> undo_, redo_;
     void buildRibbon();
     void fitRibbon();
@@ -89,6 +89,11 @@ class Window : public QMainWindow {
     void showEditor();
     void filterTree();
     void properties(int column);
+    void editCoating();
+    void editPolarization();
+    void thermalFocusReport();
+    void thermalConfigurations();
+    void thermalGeometryOptimization();
     void solveParameter(int column);
     void sourceProperties(int column);
     void rebuildEditors();
@@ -99,6 +104,8 @@ class Window : public QMainWindow {
     void changed(bool rebuild = true);
     void undo(bool redo = false);
     void addView(View);
+    void openAnalysisWindow(View);
+    QJsonArray sequentialViewState() const;
     void updatePlots();
     void editSurface(int, int);
     void editObject(int, int);

@@ -4,6 +4,7 @@ Set OPTICALCAD_BATCH to the optics_batch executable, or pass executable=.
 The same C++ project loader and calculations are used by the desktop application.
 """
 from __future__ import annotations
+import base64
 import copy
 import json
 import os
@@ -125,6 +126,69 @@ class Project:
 
     def trace_scene(self):
         return self._request("trace_scene")
+
+    def film_response(self, element, *, wavelength_um, incident_index, exit_index,
+                      angle_degrees=0, scene=False, reverse=False):
+        """R/T/A and complex Jones amplitudes of the film stack for each polarization."""
+        return self._request("film_response", element=element, wavelength_um=wavelength_um,
+                             incident_index=incident_index, exit_index=exit_index,
+                             angle_degrees=angle_degrees, scene=scene, reverse=reverse)
+
+    def thermal_focus(self, temperatures_c, *, pressure_kpa=101.325, air_gap_ppm_k=0):
+        """Paraxial focus at each wavelength and temperature."""
+        return self._request("thermal_focus", temperatures_c=list(temperatures_c),
+                             pressure_kpa=pressure_kpa, air_gap_ppm_k=air_gap_ppm_k)
+
+    def import_agf(self, path):
+        """Add or replace materials using a manufacturer AGF catalog."""
+        path = Path(path)
+        with path.open("rb") as source:
+            data = source.read(10 * 1024 * 1024 + 1)
+        if len(data) > 10 * 1024 * 1024:
+            raise OpticalCADError("AGF catalog exceeds 10 MB")
+        self._request("import_agf", catalog_base64=base64.b64encode(data).decode("ascii"), source=path.name)
+
+    def material_transmission(self, material, wavelength_um, length_mm):
+        """Internal transmission for a physical path length in the material."""
+        return self._request("material_transmission", material=material, wavelength_um=wavelength_um,
+                             length_mm=length_mm)
+
+    def thermal_study(self, *, configuration=None):
+        """Compare the saved temperature/pressure cases against their nominal focus."""
+        options = {} if configuration is None else {"configuration": configuration}
+        return self._request("thermal_study", **options)
+
+    def set_thermal_study(self, states, *, air_gap_ppm_k=0, sensor_motion_um_per_k=0,
+                          minimum_motion_um_per_k=-20, maximum_motion_um_per_k=20):
+        """Store cases specified as (name, temperature C, pressure kPa, weight)."""
+        candidate = Project(self.data, executable=self.executable, timeout=self.timeout)
+        candidate.data["version"] = max(candidate.data["version"], 16)
+        candidate.data["thermalStudy"] = {
+            "states": [{"name": name, "temperatureC": temperature, "pressureKPa": pressure,
+                        "weight": weight} for name, temperature, pressure, weight in states],
+            "airGapPpm": air_gap_ppm_k, "sensorMotionUmPerK": sensor_motion_um_per_k,
+            "minimumMotionUmPerK": minimum_motion_um_per_k,
+            "maximumMotionUmPerK": maximum_motion_um_per_k,
+        }
+        candidate.validate()
+        self.data = candidate.data
+
+    def fit_thermal_compensation(self, *, configuration=None):
+        """Fit and save sensor travel in the project. Returns before/after drift."""
+        options = {} if configuration is None else {"configuration": configuration}
+        return self._request("fit_thermal_compensation", **options)
+
+    def optimize_thermal_geometry(self, *, variables=None, efl_tolerance_mm=None, iterations=None,
+                                  fit_sensor_motion=True, apply=True):
+        """Reduce paraxial focus error across thermal states with bounded nominal geometry."""
+        options = {"fit_sensor_motion": fit_sensor_motion, "apply": apply}
+        if variables is not None:
+            options["variables"] = list(variables)
+        if efl_tolerance_mm is not None:
+            options["efl_tolerance_mm"] = efl_tolerance_mm
+        if iterations is not None:
+            options["iterations"] = iterations
+        return self._request("optimize_thermal_geometry", **options)
 
     def save(self, path):
         self.validate()

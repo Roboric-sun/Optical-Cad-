@@ -1,5 +1,6 @@
 #pragma once
 #include "optics/studies.hpp"
+#include "optics/thermal.hpp"
 #include <QByteArray>
 #include <QJsonObject>
 #include <QString>
@@ -13,6 +14,7 @@ struct Project {
     std::optional<optics::OptimizationPlan> optimization;
     std::vector<optics::Configuration> configurations;
     std::optional<optics::TolerancePlan> tolerance;
+    std::optional<optics::ThermalStudy> thermalStudy;
 };
 QByteArray serializeProject(const Project&);
 Project deserializeProject(const QByteArray&, bool validate = true);
@@ -23,12 +25,15 @@ Project gullstrandEyeProject();
 Project importGeopter(const QByteArray&, const optics::Catalog& catalog = {});
 Project importZemax(const QByteArray&, const optics::Catalog& catalog = {});
 QString zemaxAnalysisLimitation(const Project&);
+Project importCatalogData(const Project&, const QByteArray& bytes, const QString& source);
+optics::ThermalGeometryPlan thermalGeometryPlan(const Project&, const optics::ThermalStudy&);
 QByteArray exportGeopter(const Project&, bool preserveNative = true);
 void reindexOptimization(Project&, size_t at, size_t removed, size_t inserted);
 
 Project foldedMirrorProject();
 Project coordinateGroupProject();
 Project afocalTelescopeProject();
+Project porroBinocularProject(double interpupillaryDistance, double magnification);
 
 Project cylindricalLensProject();
 Project toroidalLensProject();

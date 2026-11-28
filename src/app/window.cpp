@@ -1,18 +1,22 @@
 #include "shape_editor.hpp"
+#include "analysis_window.hpp"
 #include "coordinate_editor.hpp"
 #include "number_input.hpp"
 #include "window.hpp"
 #include "study_editor.hpp"
+#include "thermal_study_editor.hpp"
 #include "learning_help.hpp"
 #include "office.hpp"
 #include "optimization_editor.hpp"
 #include "solve_editor.hpp"
 #include "field_editor.hpp"
 #include "python_console.hpp"
+#include "optics/thermal.hpp"
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
 #include <QCloseEvent>
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -41,6 +45,9 @@
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QStandardPaths>
+#include <QPointer>
+#include <QFontMetricsF>
 #include <QTabBar>
 #include <QTableWidget>
 #include <QTextEdit>
@@ -98,6 +105,7 @@ Window::Window(QWidget* parent)
     setMinimumSize(1100, 720);
     QApplication::setStyle("Fusion");
     setStyleSheet(officeStyle());
+    lastProjectDirectory_ = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     setWindowTitle("Optical CAD — Оптический модуль — " + str(project_.system.name));
     setDockNestingEnabled(true);
     setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
@@ -129,7 +137,7 @@ Window::Window(QWidget* parent)
     action(file, "Импорт Geopter JSON…", {}, [this] {
         if (!mayDiscard())
             return;
-        auto path = QFileDialog::getOpenFileName(this, "Импорт Geopter", {}, "Geopter (*.json)");
+        auto path = QFileDialog::getOpenFileName(this, "Импорт Geopter", lastProjectDirectory_, "Geopter (*.json)");
         if (path.isEmpty())
             return;
         try {
@@ -151,15 +159,18 @@ Window::Window(QWidget* parent)
     });
     action(file, "Импорт Zemax ZMX…", {}, [this] {
         if (!mayDiscard()) return;
-        const auto path = QFileDialog::getOpenFileName(this, "Импорт Zemax 13", {}, "Zemax lens (*.zmx *.ZMX)");
+        const auto path = QFileDialog::getOpenFileName(this, "Импорт Zemax 13", lastProjectDirectory_, "Zemax lens (*.zmx *.ZMX)");
         if (path.isEmpty()) return;
         try {
             QFile input(path);
             if (!input.open(QIODevice::ReadOnly) || input.size() > 32 * 1024 * 1024)
                 throw std::runtime_error("Не удалось прочитать ZMX");
             auto imported = importZemax(input.readAll(), project_.catalog);
-            setProject(std::move(imported)); path_.clear(); dirty_ = true;
-            status_->setText("Zemax ZMX: схема импортирована. DIAM принят как фиксированный световой полудиаметр. Сохраните в .optcad.");
+            imported.workspace["sequentialViews"] = sequentialViewState();
+            setProject(std::move(imported));
+            lastProjectDirectory_ = QFileInfo(path).absolutePath();
+            path_.clear();
+            status_->setText("Zemax ZMX: схема импортирована. DIAM задаёт контур; явные апертуры ограничивают лучи.");
             if(!zemaxAnalysisLimitation(project_).isEmpty())status_->setText(zemaxAnalysisLimitation(project_));
         } catch (const std::exception& e) { error(e); }
     })->setObjectName("importZemaxAction");
@@ -171,8 +182,22 @@ Window::Window(QWidget* parent)
     action(edit,"Конфигурации системы…",{},[this]{designStudies();})->setObjectName("configurationsAction");
     action(edit,"Допуски и Monte Carlo…",{},[this]{designStudies(true);})->setObjectName("tolerancesAction");
     action(edit,"Профиль и апертура поверхности…",{},[this]{surfaceShape();})->setObjectName("shapeAction");
+    action(edit, "Тонкоплёночное покрытие…", {}, [this] { editCoating(); });
+    action(edit, "Поляризация входного света…", {}, [this] { editPolarization(); });
     action(edit,"Локальные системы координат…",{},[this]{coordinates();})->setObjectName("coordinateAction");
     action(analysisMenu, "Параксиальная трассировка", {}, [this] { paraxialReport(); });
+    action(analysisMenu, "Температурный сдвиг фокуса…", {}, [this] {
+        if (project_.mode) changeMode(0);
+        thermalFocusReport();
+    });
+    action(analysisMenu, "Термоконфигурации…", {}, [this] {
+        if (project_.mode) changeMode(0);
+        thermalConfigurations();
+    })->setObjectName("thermalConfigurationsAction");
+    action(analysisMenu, "Термооптимизация геометрии…", {}, [this] {
+        if (project_.mode) changeMode(0);
+        thermalGeometryOptimization();
+    })->setObjectName("thermalGeometryAction");
     action(analysisMenu, "Описание системы", {}, [this] { prescription(); });
     for (auto v : {View::Layout, View::Spot, View::Fan, View::OPD, View::Wavefront, View::PSF,
                    View::MTF, View::RMS, View::Longitudinal, View::FieldCurvature,
@@ -219,7 +244,7 @@ Window::Window(QWidget* parent)
             "монохроматические и полихроматические PSF/MTF, Python-консоль, тангенциальные и сагиттальные ray "
             "fan, настраиваемая оптимизация.\n\nНепоследовательный: примитивы, линза и треугольные призмы, источники, "
             "отражение, преломление, диффузное рассеяние, детекторы и баланс "
-            "мощности, профили и статистика пятна.\n\nSTEP/IGES, ОПАЛ, поляризация, смешанная трассировка и интеграция с САРУС "
+            "мощности, профили и статистика пятна.\n\nSTEP/IGES, ОПАЛ, векторная дифракция, смешанная трассировка и интеграция с САРУС "
             "ещё не реализованы. Вложенные и пересекающиеся прозрачные тела не "
             "поддерживаются.\n\nPSF/MTF: прежний FFT входного зрачка или спектральный выходной зрачок. Оба режима "
             "требуют центрированной системы; проверяйте его применимость. Каталожные модели без "
@@ -349,20 +374,10 @@ Window::Window(QWidget* parent)
             p->update();
         }
     });
-    tool("settings", "Отделить окно", [this] {
-        auto* p = dynamic_cast<PlotWidget*>(views_->currentWidget());
-        if (!p)
-            return;
-        auto* dock = new QDockWidget(viewName(p->view), this);
-        dock->setAttribute(Qt::WA_DeleteOnClose);
-        auto* copy = new PlotWidget(p->view);
-        copy->setData(results_);
-        dock->setWidget(copy);
-        addDockWidget(Qt::RightDockWidgetArea, dock);
-        dock->setFloating(true);
-        dock->resize(750, 560);
-        dock->show();
-    });
+    tool("settings", "Новое независимое окно анализа", [this] {
+        if (auto* plot = dynamic_cast<PlotWidget*>(views_->currentWidget()))
+            openAnalysisWindow(plot->view);
+    }, "independentAnalysisAction");
     auto* projection=plotBar_->addAction("ZY / ZX / XY");projection->setObjectName("layoutProjectionAction");
     projection->setToolTip("Проекция схемы в глобальных координатах: ZY, ZX или XY");
     connect(projection,&QAction::triggered,this,[this]{if(auto* plot=dynamic_cast<PlotWidget*>(views_->currentWidget());plot && plot->view==View::Layout){plot->layoutProjection=(plot->layoutProjection+1)%3;plot->update();}});
@@ -383,7 +398,7 @@ Window::Window(QWidget* parent)
             p->update();
         }
     });
-    layoutRaysLabel_ = new QLabel("Лучей на поле:"); plotBar_->addWidget(layoutRaysLabel_);
+    layoutRaysLabel_ = new QLabel("На схеме, лучей на поле:"); plotBar_->addWidget(layoutRaysLabel_);
     layoutRays_ = integerSpin(13,3,101); layoutRays_->setObjectName("layoutRayCount");
     layoutRays_->setSingleStep(2); layoutRays_->setFixedWidth(64);
     layoutRays_->setToolTip("Число лучей на схеме. Сетка расчётных лучей задаётся в параметрах системы.");
@@ -652,8 +667,13 @@ Window::Window(QWidget* parent)
             solveParameter(column);
             return;
         }
-        if (!advancedSurfaces_ && row > 0 && row <= int(project_.system.surfaces.size()) &&
-            (column == 14 || column == 11)) {
+        if (row > 0 && row <= int(project_.system.surfaces.size()) && column == 6) {
+            selectRow(row - 1);
+            surfaceShape();
+            return;
+        }
+        if (row > 0 && row <= int(project_.system.surfaces.size()) &&
+            (column == 11 || (column == 14 && !advancedSurfaces_))) {
             selectRow(row - 1);
             properties(column);
         }
@@ -702,6 +722,7 @@ Window::Window(QWidget* parent)
         completed->selected = selected_;
         results_ = std::move(completed);
         status_->setText(results_->summary);
+        status_->setToolTip(results_->geometryWarning);
         updatePlots();
     });
     connect(&watcher_, &QFutureWatcher<SceneTrace>::finished, this, [this] {
@@ -1035,6 +1056,12 @@ void Window::buildRibbon() {
         b->setEnabled(!project_.mode);
         auto* stateColumn=g->column();
         b=g->small(stateColumn,"settings","Конфигурации и общий поиск",[this]{designStudies();},"configurationsButton");b->setEnabled(!project_.mode);
+        b = g->small(stateColumn, "thermo", "Термоконфигурации…", [this] { thermalConfigurations(); },
+                     "thermalConfigurationsButton");
+        b->setEnabled(!project_.mode);
+        b = g->small(stateColumn, "optimize", "Термооптимизация…", [this] { thermalGeometryOptimization(); },
+                     "thermalGeometryButton");
+        b->setEnabled(!project_.mode);
         auto* focusColumn=g->column();
         b=g->small(focusColumn,"focus","Фокус: все поля и волны",[this]{autofocus(true);},"allFieldsFocusButton");
         b->setEnabled(!project_.mode);
@@ -1047,10 +1074,10 @@ void Window::buildRibbon() {
     if(tab==4){auto* g=group("Производственные допуски");auto* b=g->large("rms","Допуски и\nкомпенсаторы",[this]{designStudies(true);},"tolerancesButton");b->setEnabled(!project_.mode);auto* col=g->column();b=g->small(col,"settings","Конфигурации системы",[this]{designStudies();},"toleranceConfigurationsButton");b->setEnabled(!project_.mode);row->addStretch();return;}
     if (tab == 5) {
         auto* g = group("Оптические материалы");
-        g->large("catalog", "Каталог\nстёкол", [this] { catalog(); });
+        g->large("catalog", "Каталог\nстёкол", [this] { catalog(); }, "glassCatalogButton");
         auto* col = g->column();
         g->small(col, "nd", "Задать вручную", [this] { manualMaterial(); });
-        g->small(col, "import", "Импорт каталога", [this] { importCatalog(); });
+        g->small(col, "import", "Импорт каталога", [this] { importCatalog(); }, "importCatalogButton");
         row->addStretch();
         return;
     }
@@ -1080,8 +1107,8 @@ void Window::buildRibbon() {
         g->small(col, "field", "Поля зрения", [this] { editFields(); }, "fieldsButton");
         g->small(col, "wave", "Длины волн", [this] { parameters(); });
         col = g->column();
-        unavailable(g->small(col, "polarization", "Поляризация", {}), "расчёт поляризации");
-        unavailable(g->small(col, "thermo", "Среда", {}), "термооптика и атмосфера");
+        g->small(col, "polarization", "Поляризация…", [this] { editPolarization(); }, "polarizationButton");
+        g->small(col, "thermo", "Термофокус…", [this] { thermalFocusReport(); }, "thermalFocusButton");
         g->small(col, "check", "Проверка", validate);
         g = group("Поверхности");
         g->large(
@@ -1115,10 +1142,11 @@ void Window::buildRibbon() {
         g->large("image", "Плоскость\nизобр.", [this] { parameters(); });
         g->large("focus", "Автофокус", [this] { autofocus(); }, "autofocusButton");
         g = group("Материалы");
-        g->large("catalog", "Каталог\nстёкол", [this] { catalog(); });
+        g->large("catalog", "Каталог\nстёкол", [this] { catalog(); }, "glassCatalogButton");
         col = g->column();
         g->small(col, "nd", "Задать вручную", [this] { manualMaterial(); });
-        g->small(col, "import", "Импорт каталога", [this] { importCatalog(); });
+        g->small(col, "import", "Импорт каталога", [this] { importCatalog(); }, "importCatalogButton");
+        g->small(col, "coating", "Покрытие…", [this] { editCoating(); }, "filmCoatingButton");
         g = group("Расчёт");
         g->large("trace", "Трасси-\nровка", [this] { recalculate(); }, "traceButton");
         col = g->column();
@@ -1154,7 +1182,7 @@ void Window::buildRibbon() {
             col, "editor", "Параметры расчёта", [this] { calculationParameters(); },
             "sceneParametersButton");
         g->small(col, "fan", "Предел сегментов", [this] { calculationParameters(); });
-        unavailable(g->small(col, "polarization", "Поляризация", {}), "расчёт поляризации");
+        g->small(col, "polarization", "Поляризация…", [this] { editPolarization(); }, "polarizationButton");
         g = group("Объекты");
         g->large("lens", "Линза", [this] { addObject(ObjectKind::Lens); }, "object_0");
         g->large("mirror", "Зеркало", [this] { addObject(ObjectKind::Mirror); }, "object_1");
@@ -1196,7 +1224,7 @@ void Window::buildRibbon() {
         g->small(col, "tilt", "Наклон", [this] { properties(7); });
         g->small(col, "material", "Материал", [this] { catalog(); });
         col = g->column();
-        g->small(col, "coating", "Покрытие", [this] { properties(16); });
+        g->small(col, "coating", "Покрытие…", [this] { editCoating(); }, "filmCoatingButton");
         g->small(col, "scatter", "Рассеяние", [this] { properties(3); });
         g->small(col, "check", "Проверка тел", validate);
         g = group("Расчёт и анализ");
@@ -1225,7 +1253,7 @@ void Window::buildRibbon() {
         g = group("Обмен");
         col = g->column();
         unavailable(g->small(col, "step", "Экспорт STEP", {}), "экспорт CAD геометрии");
-        g->small(col, "import", "Импорт каталога", [this] { importCatalog(); });
+        g->small(col, "import", "Импорт каталога", [this] { importCatalog(); }, "importCatalogButton");
     }
     row->addStretch();
     ribbon_->setProperty("naturalWidth", row->sizeHint().width());
@@ -1308,6 +1336,295 @@ void Window::filterTree() {
     for (int i = 0; i < tree_->topLevelItemCount(); ++i)
         apply(tree_->topLevelItem(i));
 }
+void Window::editCoating() {
+    const bool scene = project_.mode != 0;
+    const size_t index = size_t(selected_);
+    if (index >= (scene ? project_.scene.objects.size() : project_.system.surfaces.size())) {
+        QMessageBox::information(this, "Покрытие", "Выберите оптический элемент в навигаторе.");
+        return;
+    }
+    const auto revision = revision_;
+    const auto* surface = scene ? nullptr : &project_.system.surfaces[index];
+    const auto* object = scene ? &project_.scene.objects[index] : nullptr;
+    const auto original = scene ? object->coating : surface->coating;
+    const bool mirror = scene ? object->kind == ObjectKind::Mirror || object->interaction == Interaction::Reflect
+                              : surface->kind == SurfaceKind::Mirror;
+    const bool allowsFilm = scene ? object->kind != ObjectKind::Detector && object->interaction != Interaction::Absorb &&
+                                   object->interaction != Interaction::Diffuse
+                                 : surface->kind != SurfaceKind::Stop && !surface->coordinateOnly &&
+                                   surface->idealFocalLength == 0;
+    const bool allowsPolarizer = !scene && !mirror && !surface->coordinateOnly && surface->idealFocalLength == 0;
+    QDialog dialog(this);
+    dialog.setObjectName("filmCoatingDialog");
+    dialog.setWindowTitle("Покрытие — " + str(scene ? object->name : surface->name));
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* note = new QLabel(scene && !mirror
+        ? "Слои идут снаружи к материалу тела. При выходе луч видит обратный порядок."
+        : "Укажите слои в порядке встречи с лучом. Последний слой прилегает к основанию.");
+    note->setWordWrap(true);
+    layout->addWidget(note);
+    auto* table = new QTableWidget;
+    configureTable(table, {"Материал", "Толщина, нм", "Поглощение κ"});
+    table->setObjectName("filmLayerTable");
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    layout->addWidget(table);
+    auto append = [&](const FilmLayer& layer) {
+        const int row = table->rowCount();
+        table->insertRow(row);
+        auto* glass = new QComboBox(table);
+        for (const auto& m : project_.catalog.materials) glass->addItem(str(m.name));
+        glass->model()->sort(0);
+        glass->setCurrentText(str(layer.material));
+        table->setCellWidget(row, 0, glass);
+        table->setItem(row, 1, new QTableWidgetItem(QString::number(layer.thicknessNm, 'g', 17)));
+        table->setItem(row, 2, new QTableWidgetItem(QString::number(layer.extinction, 'g', 17)));
+        table->setCurrentCell(row, 1);
+    };
+    for (const auto& layer : original.layers) append(layer);
+    auto* layerButtons = new QHBoxLayout;
+    auto* add = new QPushButton("Добавить слой");
+    add->setObjectName("addFilmLayerButton");
+    auto* remove = new QPushButton("Удалить слой");
+    layerButtons->addWidget(add);
+    layerButtons->addWidget(remove);
+    layerButtons->addStretch();
+    layout->addLayout(layerButtons);
+    add->setEnabled(allowsFilm);
+    connect(add, &QPushButton::clicked, &dialog, [&] {
+        if (table->rowCount() < int(maximumFilmLayers)) append({"N-BK7", 100, 0});
+    });
+    connect(remove, &QPushButton::clicked, &dialog, [table] {
+        if (table->currentRow() >= 0) table->removeRow(table->currentRow());
+    });
+
+    auto* form = new QFormLayout;
+    layout->addLayout(form);
+    auto* reflectivity = spin(scene ? object->reflectivity : surface->reflectivity, 0, 1, 9);
+    const double originalReflection = scene ? object->reflectivity : surface->reflectivity;
+    form->addRow("Коэффициент отражения R", reflectivity);
+    auto* active = new QCheckBox("Линейный поляризатор");
+    active->setObjectName("coatingPolarizerCheck");
+    const auto polarizer = original.polarizer.value_or(LinearPolarizer{});
+    active->setEnabled(allowsPolarizer);
+    active->setChecked(original.polarizer.has_value());
+    auto* angle = spin(polarizer.angleDegrees, -360, 360, 8);
+    auto* leakage = spin(polarizer.leakage, 0, 1, 10);
+    const double displayedAngle = angle->value(), displayedLeakage = leakage->value();
+    for (auto* value : {angle, leakage}) {
+        value->setEnabled(active->isChecked());
+        connect(active, &QCheckBox::toggled, value, &QWidget::setEnabled);
+    }
+    if (allowsPolarizer || original.polarizer) {
+        form->addRow(active);
+        form->addRow("Ось от локальной X к Y, °", angle);
+        form->addRow("Пропускание поперёк оси", leakage);
+    } else {
+        for (auto* widget : {static_cast<QWidget*>(active), static_cast<QWidget*>(angle), static_cast<QWidget*>(leakage)}) {
+            widget->setParent(&dialog);
+            widget->hide();
+        }
+    }
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText("Применить");
+    buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
+    layout->addWidget(buttons);
+    const double displayedReflection = reflectivity->value();
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        try {
+            if (revision != revision_) throw std::invalid_argument("Проект изменился. Откройте редактор заново.");
+            Coating coating;
+            for (int row = 0; row < table->rowCount(); ++row) {
+                bool thicknessOk, extinctionOk;
+                const double thickness = uiNumber(table->item(row, 1)->text(), &thicknessOk);
+                const double extinction = uiNumber(table->item(row, 2)->text(), &extinctionOk);
+                if (!thicknessOk || !extinctionOk)
+                    throw std::invalid_argument("Проверьте числа в слое " + std::to_string(row + 1));
+                const auto* glass = qobject_cast<QComboBox*>(table->cellWidget(row, 0));
+                coating.layers.push_back({glass->currentText().toStdString(), thickness, extinction});
+            }
+            if (active->isChecked()) {
+                coating.polarizer = LinearPolarizer{
+                    angle->value() == displayedAngle ? polarizer.angleDegrees : angle->value(),
+                    leakage->value() == displayedLeakage ? polarizer.leakage : leakage->value()};
+            }
+            auto candidate = project_;
+            auto assign = [&](auto& element) {
+                element.coating = std::move(coating);
+                element.reflectivity = reflectivity->value() == displayedReflection ? originalReflection : reflectivity->value();
+            };
+            if (scene) assign(candidate.scene.objects[index]);
+            else assign(candidate.system.surfaces[index]);
+            validateProject(candidate);
+            checkpoint();
+            project_ = std::move(candidate);
+            changed();
+            dialog.accept();
+        } catch (const std::exception& e) {
+            QMessageBox::warning(&dialog, "Проверка покрытия", QString::fromUtf8(e.what()));
+        }
+    });
+    dialog.resize(560, 440);
+    dialog.exec();
+}
+
+void Window::editPolarization() {
+    const bool scene = project_.mode != 0;
+    const size_t index = size_t(std::max(0, sources_->currentRow()));
+    if (scene && index >= project_.scene.sources.size()) return;
+    const auto revision = revision_;
+    const auto saved = scene ? project_.scene.sources[index].inputStokes : project_.system.inputStokes;
+    const auto initial = saved.value_or(Vec3{});
+    QDialog dialog(this);
+    dialog.setObjectName("inputPolarizationDialog");
+    dialog.setWindowTitle(scene ? "Поляризация — " + str(project_.scene.sources[index].name)
+                                : "Поляризация входного света");
+    auto* form = new QFormLayout(&dialog);
+    auto* hint = new QLabel("Компоненты Стокса нормированы по мощности. Нули задают неполяризованный свет. Ось отсчёта — проекция X на плоскость луча.");
+    hint->setWordWrap(true);
+    hint->setMinimumWidth(360);
+    form->addRow(hint);
+    auto* track = new QCheckBox("Учитывать поляризацию на интерфейсах");
+    track->setObjectName("trackPolarizationCheck");
+    track->setChecked(saved.has_value());
+    form->addRow(track);
+    auto* q = spin(initial.x, -1, 1, 10);
+    auto* u = spin(initial.y, -1, 1, 10);
+    auto* v = spin(initial.z, -1, 1, 10);
+    const Vec3 displayed{q->value(), u->value(), v->value()};
+    form->addRow("Q/I", q);
+    form->addRow("U/I", u);
+    form->addRow("V/I", v);
+    for (auto* value : {q, u, v}) {
+        value->setEnabled(track->isChecked());
+        connect(track, &QCheckBox::toggled, value, &QWidget::setEnabled);
+    }
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText("Применить");
+    buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
+    form->addRow(buttons);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        try {
+            if (revision != revision_) throw std::invalid_argument("Проект изменился. Откройте редактор заново.");
+            auto candidate = project_;
+            auto& target = scene ? candidate.scene.sources[index].inputStokes : candidate.system.inputStokes;
+            if (track->isChecked())
+                target = Vec3{q->value() == displayed.x ? initial.x : q->value(),
+                              u->value() == displayed.y ? initial.y : u->value(),
+                              v->value() == displayed.z ? initial.z : v->value()};
+            else target.reset();
+            validateProject(candidate);
+            checkpoint();
+            project_ = std::move(candidate);
+            changed();
+            dialog.accept();
+        } catch (const std::exception& e) {
+            QMessageBox::warning(&dialog, "Проверка поляризации", QString::fromUtf8(e.what()));
+        }
+    });
+    dialog.exec();
+}
+
+void Window::thermalFocusReport() {
+    if (project_.mode) return;
+    QDialog dialog(this);
+    dialog.setObjectName("thermalFocusDialog");
+    dialog.setWindowTitle("Температурный сдвиг фокуса");
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* hint = new QLabel("Опорная схема при 20 °C и 101,325 кПа. Для центрированных систем со стёклами с термоданными. Давление относится к сухому воздуху.");
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    auto* form = new QFormLayout;
+    auto* from = spin(0, thermalMinimumC, thermalMaximumC, 3);
+    auto* to = spin(40, thermalMinimumC, thermalMaximumC, 3);
+    auto* steps = integerSpin(5, 1, 51);
+    auto* pressure = spin(thermalReferenceKPa, 0, 120, 3);
+    auto* expansion = spin(0, -200, 200, 4);
+    form->addRow("От, °C", from);
+    form->addRow("До, °C", to);
+    form->addRow("Число точек", steps);
+    form->addRow("Давление, кПа", pressure);
+    form->addRow("ТКЛР воздушных зазоров, ppm/K", expansion);
+    layout->addLayout(form);
+    auto* table = new QTableWidget;
+    table->setObjectName("thermalFocusTable");
+    configureTable(table, {"T, °C", "λ, мкм", "n воздуха", "EFL, мм", "BFL, мм", "Фокус − экран, мм"});
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    layout->addWidget(table);
+    auto* message = new QLabel;
+    message->setWordWrap(true);
+    layout->addWidget(message);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    buttons->button(QDialogButtonBox::Close)->setText("Закрыть");
+    auto* run = buttons->addButton("Рассчитать", QDialogButtonBox::ActionRole);
+    auto* configurations = buttons->addButton("Термоконфигурации…", QDialogButtonBox::ActionRole);
+    run->setObjectName("runThermalFocusButton");
+    layout->addWidget(buttons);
+    auto calculate = [&] {
+        table->setRowCount(0);
+        message->clear();
+        try {
+            std::vector<double> temperatures;
+            for (int i = 0; i < steps->value(); ++i)
+                temperatures.push_back(steps->value() == 1 ? from->value() :
+                    std::lerp(from->value(), to->value(), double(i) / (steps->value() - 1)));
+            const auto samples = thermalFocus(project_.system, project_.catalog, temperatures,
+                                              pressure->value(), expansion->value());
+            table->setRowCount(int(samples.size()));
+            for (int row = 0; row < table->rowCount(); ++row) {
+                const auto& s = samples[size_t(row)];
+                const std::array values{s.temperatureC, s.wavelengthUm, s.airIndex, s.eflMm, s.bflMm, s.imageOffsetMm};
+                for (int col = 0; col < int(values.size()); ++col)
+                    table->setItem(row, col, new QTableWidgetItem(QString::number(values[size_t(col)], 'g', 11)));
+            }
+        } catch (const std::exception& e) {
+            message->setText(QString::fromUtf8(e.what()));
+        }
+    };
+    connect(run, &QPushButton::clicked, &dialog, calculate);
+    connect(configurations, &QPushButton::clicked, &dialog, [this] { thermalConfigurations(); });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    calculate();
+    dialog.resize(720, 520);
+    dialog.exec();
+}
+
+void Window::thermalConfigurations() {
+    if (project_.mode) return;
+    const auto revision = revision_;
+    const auto model = project_;
+    std::optional<ThermalStudy> result;
+    if (!editThermalStudy(this, model, result)) return;
+    if (revision != revision_) {
+        error(std::invalid_argument("Проект изменился. Откройте термоконфигурации заново."));
+        return;
+    }
+    checkpoint();
+    project_.thermalStudy = std::move(result);
+    changed(false);
+}
+
+void Window::thermalGeometryOptimization() {
+    if (project_.mode) return;
+    const auto revision = revision_;
+    try {
+        const auto limitation = zemaxAnalysisLimitation(project_);
+        if (!limitation.isEmpty()) throw std::invalid_argument(limitation.toStdString());
+        const auto model = project_;
+        auto result = editThermalGeometry(this, model);
+        if (!result) return;
+        if (revision != revision_)
+            throw std::invalid_argument("Проект изменился. Запустите термооптимизацию заново.");
+        checkpoint();
+        project_ = std::move(*result);
+        changed();
+    } catch (const std::exception& e) {
+        error(e);
+    }
+}
+
 void Window::properties(int column) {
     auto* table = project_.mode ? objects_ : surfaces_;
     if (selected_ < 0 || selected_ >= table->rowCount())
@@ -1344,6 +1661,8 @@ void Window::properties(int column) {
             form->addRow(new QLabel("T применяется к пропусканию по Френелю. Спектральные покрытия "
                                     "ещё не моделируются."));
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        buttons->button(QDialogButtonBox::Ok)->setText("Применить");
+        buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
         form->addRow(buttons);
         connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -1387,6 +1706,8 @@ void Window::properties(int column) {
             values << value;
         }
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        buttons->button(QDialogButtonBox::Ok)->setText("Применить");
+        buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
         form->addRow(buttons);
         connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
@@ -1482,7 +1803,16 @@ void Window::rebuildEditors() {
             project_.system.surfaces[r].kind = SurfaceKind(i);
             changed();
         });
-        set(surfaces_, r + 1, 3, num(v.radius));
+        auto* kindBox = qobject_cast<QComboBox*>(surfaces_->cellWidget(r + 1, 2));
+        const bool asphere = std::any_of(v.asphere.begin(), v.asphere.end(), [](double value) { return value != 0; });
+        if (kindBox && (v.coordinateOnly || v.idealFocalLength != 0 || asphere || v.profile != SurfaceProfile::Standard)) {
+            const QString type = v.coordinateOnly ? "Разрыв координат" : v.idealFocalLength != 0 ? "Идеальная линза"
+                : asphere ? "Чётная асфера" : v.profile == SurfaceProfile::Toroidal ? "Тороидальная"
+                : v.profile == SurfaceProfile::XYPolynomial ? "XY полином" : "Цилиндрическая";
+            kindBox->setItemText(int(v.kind), type);
+            kindBox->setToolTip("Параметры — двойной щелчок по полудиаметру или команда «Профиль и апертура…»");
+        }
+        set(surfaces_, r + 1, 3, v.radius == 0 ? "∞" : num(v.radius));
         set(surfaces_, r + 1, 4, num(v.thickness));
         for (const auto& a : s.solves)
             if (a.surface == size_t(r)) {
@@ -1514,7 +1844,9 @@ void Window::rebuildEditors() {
             set(surfaces_, r + 1, 11,
                 v.tilt.norm2() + v.decenter.norm2() < 1e-20
                     ? QString("—")
-                    : QString("%1; %2; %3 °").arg(num(v.tilt.x), num(v.tilt.y), num(v.tilt.z)),
+                    : QString("%1/%2/%3° · Δ %4/%5/%6 мм")
+                          .arg(num(v.tilt.x), num(v.tilt.y), num(v.tilt.z),
+                               num(v.decenter.x), num(v.decenter.y), num(v.decenter.z)),
                 false);
             surfaces_->item(r + 1, 14)->setToolTip("Двойной щелчок — коэффициенты T/R");
             surfaces_->item(r + 1, 11)->setToolTip("Двойной щелчок — наклон и децентрировка");
@@ -1635,7 +1967,8 @@ void Window::rebuildTree() {
         node(params, usesPhysicalStop(s)?"Диаметр STOP":"Апертура", num(s.pupilDiameter) + " мм", "aperture");
         node(params, "Поля зрения", QString::number(s.fields.size()) + " поля", "field");
         node(params, "Длины волн", QString::number(s.wavelengths.size()) + " волны", "wave");
-        node(params, "Поляризация", "не учитывается", "polarization");
+        node(params, "Поляризация на входе", s.inputStokes
+            ? vector(*s.inputStokes, {}) : "неполяризованный свет", "polarization");
         node(params, "Среда", "опорные условия", "thermo");
         auto* surfaces = node(root, "Поверхности", QString::number(s.surfaces.size() + 2) + " шт.");
         node(surfaces, "0 Объект", s.objectDistance > 0 ? num(s.objectDistance) + " мм" : "∞",
@@ -1655,8 +1988,10 @@ void Window::rebuildTree() {
             node(item, "Толщина", num(v.thickness) + " мм", "editor");
             node(item, "Материал", str(v.material), "material");
             node(item, "Свет. полудиаметр", num(v.semiDiameter) + " мм", "aperture");
-            node(item, "Покрытие",
-                 QString("T %1; R %2").arg(num(v.transmission), num(v.reflectivity)), "coating");
+            node(item, "Покрытие", v.coating.empty()
+                ? QString("T %1; R %2").arg(num(v.transmission), num(v.reflectivity))
+                : QString("Слоёв %1%2").arg(v.coating.layers.size())
+                    .arg(v.coating.polarizer ? " · поляризатор" : ""), "coating");
             node(item, "Наклон / децентр.", vector(v.tilt, "°") + " / " + vector(v.decenter, "мм"),
                  "tilt");
             if(v.profile!=SurfaceProfile::Standard || v.aperture.shape!=ApertureShape::Circle || v.aperture.obscuration!=0)node(item,"Профиль / апертура",QString("%1 / %2 · экран %3 мм").arg(int(v.profile)).arg(int(v.aperture.shape)).arg(v.aperture.obscuration),"aperture");
@@ -1690,7 +2025,7 @@ void Window::rebuildTree() {
         params->setData(0, Qt::UserRole + 1, "parameters");
         node(params, "Лучей на анализ", QString::number(s.rayCount), "editor");
         node(params, "Предел сегментов", QString::number(s.maxSegments), "editor");
-        node(params, "Учёт поляризации", "не учитывается", "polarization");
+        node(params, "Поляризация", "задаётся по источникам", "polarization");
         auto* coordinates = node(root, "Системы координат", "глобальная");
         node(coordinates, "Начало X/Y/Z", "0; 0; 0 мм", "axes");
         auto* srcs = node(root, "Источники", QString::number(s.sources.size()) + " шт.");
@@ -1702,6 +2037,7 @@ void Window::rebuildTree() {
             node(source, "Наклон X/Y/Z", vector(src.pose.tilt, "°"), "tilt");
             node(source, "Распределение", distributions[int(src.distribution)], "source");
             node(source, "Мощность", num(src.power) + " Вт", "source");
+            if (src.inputStokes) node(source, "Q/I, U/I, V/I", vector(*src.inputStokes, {}), "polarization");
             node(source, "Лучей на схеме", QString::number(s.displayRays), "rays");
         }
         size_t count = std::count_if(s.objects.begin(), s.objects.end(),
@@ -1731,7 +2067,9 @@ void Window::rebuildTree() {
                 if (o.kind == ObjectKind::Prism)
                     node(item, "Угол вершины", num(2 * atan(o.size.x / (2 * o.size.z)) / deg) + "°",
                          "prism");
-                node(item, "Покрытие", "R " + num(o.reflectivity), "coating");
+                node(item, "Отражение", "R " + num(o.reflectivity), "coating");
+            if (!o.coating.empty())
+                node(item, "Покрытие", QString("Слоёв %1").arg(o.coating.layers.size()), "coating");
                 node(item, "Рассеяние",
                      o.interaction == Interaction::Diffuse ? "ламбертовское" : "не задано",
                      "scatter");
@@ -1820,13 +2158,31 @@ void Window::addView(View v) {
     views_->setCurrentIndex(i);
     if (uiReady_) rebuildTree();
 }
+QJsonArray Window::sequentialViewState() const {
+    if (project_.mode != 0) return project_.workspace["sequentialViews"].toArray();
+    QJsonArray tabs;
+    for (int i = 0; i < views_->count(); ++i)
+        if (const auto* plot = dynamic_cast<const PlotWidget*>(views_->widget(i))) tabs.append(int(plot->view));
+    return tabs;
+}
+void Window::openAnalysisWindow(View view) {
+    auto* dock = new AnalysisWindow(view, this);
+    dock->plot()->select = [this](int i) { selectRow(i); };
+    addDockWidget(Qt::RightDockWidgetArea, dock);
+    dock->setFloating(true);
+    dock->resize(850, 620);
+    dock->show();
+    dock->refresh(project_, results_, revision_);
+}
 void Window::updatePlots() {
     if (results_) {
         results_->hidden = hidden_;
         results_->displayRays = displayRays_->value();
     }
     for (auto* plot : findChildren<PlotWidget*>())
-        plot->setData(results_);
+        if (!plot->independent) plot->setData(results_);
+    for (auto* dock : findChildren<QDockWidget*>())
+        if (auto* analysis = dynamic_cast<AnalysisWindow*>(dock)) analysis->refresh(project_, results_, revision_);
     if (results_ && results_->scene && !results_->scene->detectors.empty()) {
         const auto& dt = results_->scene->detectors[std::min(
             size_t(results_->detector), results_->scene->detectors.size() - 1)];
@@ -1896,8 +2252,8 @@ void Window::editSurface(int r, int c) {
     if (c == 1)
         candidate.name = item->text().toStdString();
     else {
-        bool ok;
-        double v = uiNumber(item->text(), &ok);
+        bool ok = true;
+        double v = c == 3 && item->text().trimmed() == "∞" ? 0 : uiNumber(item->text(), &ok);
         if (!ok || !std::isfinite(v)) {
             rebuildEditors();
             return;
@@ -2334,6 +2690,11 @@ void Window::parameters() {
     form->addRow("Расстояние объекта, мм (0 = ∞)", distance);
     auto* defocus = spin(s.defocus, -10000, 10000);
     form->addRow("Дефокус, мм", defocus);
+    auto* aiming = new QComboBox;
+    aiming->addItems({"Исходный режим Optical CAD", "Выключено", "Параксиальный размер STOP", "Реальный размер STOP"});
+    aiming->setCurrentIndex(int(s.rayAiming));
+    if (usesPhysicalStop(s)) aiming->setEnabled(false);
+    form->addRow("Наведение лучей", aiming);
     auto* grid = integerSpin(s.pupilGrid, 3, 65);
     form->addRow("Сетка зрачка (нечётное число)", grid);
     auto* fields = new QTextEdit; fields->setObjectName("parameterFields");
@@ -2359,6 +2720,8 @@ void Window::parameters() {
     auto* primary = integerSpin(s.primary + 1, 1, 20);
     form->addRow("Первичная волна (номер с 1)", primary);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText("Применить");
+    buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
     form->addRow(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
@@ -2370,6 +2733,7 @@ void Window::parameters() {
             candidate.objectDistance = distance->value();
             candidate.defocus = defocus->value();
             candidate.pupilGrid = grid->value() | 1;
+            candidate.rayAiming = RayAiming(aiming->currentIndex());
             candidate.fields.clear();
             candidate.wavelengths.clear();
             std::istringstream fin(fields->toPlainText().replace(',', '.').toStdString());
@@ -2441,6 +2805,8 @@ void Window::calculationParameters() {
     form->addRow("Предел сегментов", segments);
     form->addRow("Зерно генератора (повторяемость)", seed);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText("Применить");
+    buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
     form->addRow(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
@@ -2462,10 +2828,11 @@ void Window::calculationParameters() {
 void Window::catalog() {
     QDialog dialog(this);
     dialog.setWindowTitle("Каталог оптических материалов");
-    dialog.resize(690, 350);
+    dialog.resize(940, 390);
     auto* layout = new QVBoxLayout(&dialog);
     auto* table = new QTableWidget;
-    configureTable(table, {"Материал", "nd", "Vd", "nF", "nC"});
+    configureTable(table, {"Материал", "nd", "Vd", "nF", "nC", "Термоданные", "Внутр. пропускание", "Источник"});
+    table->setColumnWidth(6, 155);
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setRowCount(project_.catalog.materials.size());
     int r = 0;
@@ -2474,10 +2841,22 @@ void Window::catalog() {
             try { return num(m.index(wavelength)); }
             catch (const std::exception&) { return QStringLiteral("—"); }
         };
-        QStringList values = {str(m.name), indexAt(.5875618), num(m.vd),
-                              indexAt(.4861327), indexAt(.6562725)};
-        for (int c = 0; c < 5; ++c)
-            table->setItem(r, c, new QTableWidgetItem(values[c]));
+        const auto properties = materialThermalProperties(m);
+        const auto& transmission = m.data.transmission;
+        const QString waveRange = transmission.empty() ? QString("—") :
+            QString("%1–%2 мкм").arg(num(transmission.front().wavelengthUm), num(transmission.back().wavelengthUm));
+        const bool builtInThermal = properties && !m.data.thermal && !m.data.expansionPpm;
+        const QString source = m.data.origin.source.empty() ? (builtInThermal ? "SCHOTT" : "—") : str(m.data.origin.source);
+        const QStringList values = {str(m.name), indexAt(.5875618), num(m.vd), indexAt(.4861327),
+            indexAt(.6562725), properties ? "TD и ТКЛР" : "—", waveRange, source};
+        for (int c = 0; c < values.size(); ++c) table->setItem(r, c, new QTableWidgetItem(values[c]));
+        table->item(r, 0)->setToolTip(QString("Диапазон дисперсии %1–%2 мкм")
+            .arg(num(m.minWavelength), num(m.maxWavelength)));
+        if (properties)
+            table->item(r, 5)->setToolTip(QString("ТКЛР %1 ppm/К · опорная температура %2 °C")
+                .arg(num(properties->expansionPpm), num(properties->index.referenceC)));
+        if (!m.data.origin.sha256.empty())
+            table->item(r, 7)->setToolTip("SHA-256 " + str(m.data.origin.sha256));
         ++r;
     }
     auto* search = new QLineEdit;
@@ -2540,7 +2919,7 @@ void Window::manualMaterial() {
     dialog.exec();
 }
 void Window::importCatalog() {
-    auto path = QFileDialog::getOpenFileName(this, "Импорт Zemax AGF · Sellmeier 1", {},
+    auto path = QFileDialog::getOpenFileName(this, "Импорт каталога стёкол Zemax AGF", {},
                                              "AGF (*.agf *.AGF)");
     if (path.isEmpty())
         return;
@@ -2548,10 +2927,9 @@ void Window::importCatalog() {
         QFile file(path);
         if (!file.open(QIODevice::ReadOnly) || file.size() > 10 * 1024 * 1024)
             throw std::runtime_error("Невозможно открыть каталог");
-        auto staged = project_.catalog;
-        staged.importAGF(file.readAll().toStdString());
+        auto imported = importCatalogData(project_, file.readAll(), QFileInfo(path).fileName());
         checkpoint();
-        project_.catalog = staged;
+        project_ = std::move(imported);
         changed();
     } catch (const std::exception& e) {
         error(e);
@@ -2828,7 +3206,8 @@ void Window::exportCSV() {
                      .arg(i + 1)
                      .arg(d.project.system.fields[i].x)
                      .arg(d.project.system.fields[i].y)
-                     .arg(d.spots[i].rms * 1000, 0, 'g', 14)
+                     .arg(d.spots[i].traceFailed() || !std::isfinite(d.spots[i].rms)
+                         ? QString() : QString::number(d.spots[i].rms * 1000, 'g', 14))
                      .arg(d.spots[i].samples.size())
                      .arg(d.spots[i].launched));
     } else if (view == View::Layout) {
@@ -2870,9 +3249,13 @@ void Window::exportCSV() {
 bool Window::mayDiscard() {
     if (!dirty_)
         return true;
-    auto answer =
-        QMessageBox::question(this, "Несохранённый проект", "Сохранить изменения проекта?",
-                              QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel);
+    QMessageBox dialog(QMessageBox::Question, "Несохранённый проект", "Сохранить изменения проекта?",
+                       QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, this);
+    dialog.button(QMessageBox::Save)->setText("Сохранить");
+    dialog.button(QMessageBox::Discard)->setText("Не сохранять");
+    dialog.button(QMessageBox::Cancel)->setText("Отмена");
+    dialog.setDefaultButton(QMessageBox::Save);
+    const auto answer = dialog.exec();
     if (answer == QMessageBox::Cancel)
         return false;
     if (answer == QMessageBox::Save) {
@@ -2884,7 +3267,7 @@ bool Window::mayDiscard() {
 void Window::save(bool as) {
     QString path = path_;
     if (as || path.isEmpty())
-        path = QFileDialog::getSaveFileName(this, "Сохранить оптический проект", path_,
+        path = QFileDialog::getSaveFileName(this, "Сохранить оптический проект", path_.isEmpty() ? lastProjectDirectory_ : path_,
                                             "Optical CAD (*.optcad)");
     if (path.isEmpty())
         return;
@@ -2899,6 +3282,7 @@ void Window::save(bool as) {
         project_.workspace[project_.mode ? "nonsequentialViews" : "sequentialViews"] = tabs;
         saveProject(path, project_);
         path_ = path;
+        lastProjectDirectory_ = QFileInfo(path).absolutePath();
         dirty_ = false;
         setWindowTitle("Optical CAD — Оптический модуль — " + QFileInfo(path_).fileName());
     } catch (const std::exception& e) {
@@ -2908,7 +3292,7 @@ void Window::save(bool as) {
 void Window::open() {
     if (!mayDiscard())
         return;
-    auto path = QFileDialog::getOpenFileName(this, "Открыть проект или оптическую схему", QFileInfo(path_).absolutePath(), "Оптические проекты (*.optcad *.json *.zmx *.ZMX);;Optical CAD (*.optcad);;Geopter (*.json);;Zemax (*.zmx *.ZMX)");
+    auto path = QFileDialog::getOpenFileName(this, "Открыть проект или оптическую схему", lastProjectDirectory_, "Оптические проекты (*.optcad *.json *.zmx *.ZMX);;Optical CAD (*.optcad);;Geopter (*.json);;Zemax (*.zmx *.ZMX)");
     if (path.isEmpty())
         return;
     try {
@@ -2919,9 +3303,10 @@ void Window::open() {
             QFile input(path); if(!input.open(QIODevice::ReadOnly) || input.size()>32*1024*1024) throw std::runtime_error("Не удалось открыть файл");
             p=zemax?importZemax(input.readAll(),project_.catalog):importGeopter(input.readAll());
         } else p=loadProject(path);
+        if (exchange) p.workspace["sequentialViews"] = sequentialViewState();
         setProject(std::move(p));
+        lastProjectDirectory_ = QFileInfo(path).absolutePath();
         path_ = exchange ? QString() : path;
-        if(zemax)dirty_=true;
         setWindowTitle("Optical CAD — Оптический модуль — " + QFileInfo(path).fileName());
     } catch (const std::exception& e) {
         error(e);
@@ -2932,6 +3317,34 @@ void Window::openExamples() {
     auto* form = new QVBoxLayout(&dialog);
     auto* info = new QLabel("Выберите готовую систему. Изменения сохраняйте отдельным проектом через «Сохранить как».");
     info->setWordWrap(true); form->addWidget(info);
+    auto* binocular = new QPushButton("Бинокулярная система Порро…");
+    binocular->setObjectName("porroBinocularExampleButton");
+    form->addWidget(binocular);
+    connect(binocular, &QPushButton::clicked, &dialog, [&] {
+        QDialog options(&dialog);
+        options.setWindowTitle("Двухканальный бинокуляр Порро");
+        auto* settings = new QFormLayout(&options);
+        auto* spacing = spin(64, 45, 80, 1);
+        auto* power = spin(8, 2, 12, 1);
+        settings->addRow("Межзрачковое расстояние, мм", spacing);
+        settings->addRow("Угловое увеличение", power);
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+        buttons->button(QDialogButtonBox::Ok)->setText("Создать");
+        buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
+        settings->addRow(buttons);
+        connect(buttons, &QDialogButtonBox::accepted, &options, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &options, &QDialog::reject);
+        if (options.exec() != QDialog::Accepted || !mayDiscard()) return;
+        try {
+            auto binocularProject = porroBinocularProject(spacing->value(), power->value());
+            validateProject(binocularProject);
+            setProject(std::move(binocularProject));
+            path_.clear();
+            dialog.accept();
+        } catch (const std::exception& e) {
+            error(e);
+        }
+    });
     auto* eye = new QPushButton("Глаз Гульстранда № 1 (6 преломляющих поверхностей)");
     eye->setObjectName("gullstrandExampleButton"); form->addWidget(eye);
     connect(eye,&QPushButton::clicked,&dialog,[&]{
@@ -3067,9 +3480,15 @@ static void reportDialog(QWidget* parent, QString title, QString text) {
     auto* layout = new QVBoxLayout(&dialog);
     auto* edit = new QPlainTextEdit(text);
     edit->setReadOnly(true);
-    edit->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    const auto fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+    edit->setStyleSheet(QString("font-family: '%1'").arg(fixed.family()));
+    edit->setFont(fixed);
+    edit->setLineWrapMode(QPlainTextEdit::NoWrap);
+    edit->setTabStopDistance(QFontMetricsF(fixed).horizontalAdvance(' ') * 20);
     layout->addWidget(edit);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Close);
+    buttons->button(QDialogButtonBox::Save)->setText("Сохранить");
+    buttons->button(QDialogButtonBox::Close)->setText("Закрыть");
     layout->addWidget(buttons);
     QObject::connect(buttons->button(QDialogButtonBox::Close), &QPushButton::clicked, &dialog,
                      &QDialog::accept);
@@ -3103,6 +3522,8 @@ void Window::rayReport() {
     form->addRow("Поле", field);
     form->addRow("Длина волны", wave);
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText("Применить");
+    buttons->button(QDialogButtonBox::Cancel)->setText("Отмена");
     form->addRow(buttons);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
@@ -3137,6 +3558,13 @@ void Window::rayReport() {
                     .arg(t.exitDirection.x, 0, 'g', 12)
                     .arg(t.exitDirection.y, 0, 'g', 12)
                     .arg(t.exitDirection.z, 0, 'g', 12);
+        if (t.exitPolarization) {
+            const auto& [axis, stokes] = *t.exitPolarization;
+            text += QString("Выходные Q/I, U/I, V/I: %1, %2, %3\nОсь отсчёта: %4, %5, %6\n")
+                .arg(num(stokes.x), num(stokes.y), num(stokes.z), num(axis.x), num(axis.y), num(axis.z));
+        }
+        if (t.bulkAbsorbedPower > 0)
+            text += "Поглощено внутри материалов: " + num(t.bulkAbsorbedPower) + "\n";
         reportDialog(this, "Одиночный луч", text);
     } catch (const std::exception& e) {
         error(e);
@@ -3193,6 +3621,13 @@ void Window::prescription() {
                     .arg(str(a.material))
                     .arg(a.semiDiameter, 0, 'g', 12)
                     .arg(a.conic, 0, 'g', 12);
+    }
+    try {
+        const auto p = paraxial(s, project_.catalog, s.wavelengths.at(s.primary).um);
+        text += QString("\nEFL %1 мм    BFL %2 мм    f/%3    рабочее f/%4\n")
+            .arg(num(p.efl), num(p.bfl), num(p.fNumber), p.workingFNumber > 0 ? num(p.workingFNumber) : "—");
+    } catch (const std::exception& e) {
+        text += "\nПервый порядок: " + QString::fromUtf8(e.what()) + "\n";
     }
     text += "\nВолны, мкм (вес):\n";
     for (auto w : s.wavelengths)

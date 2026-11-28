@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QFile>
 #include <QJsonDocument>
+#include <QJsonArray>
 #include <QStringConverter>
 #include <iostream>
 
@@ -73,19 +74,35 @@ int main(int argc,char** argv) {
         const auto result=executeRequest({{"operation","import_zemax"},{"data",QString::fromUtf8(bytes)}});
         check(result["project"].isObject(),"batch API imports text without a preexisting project");
         const std::vector<std::pair<QByteArray,QByteArray>> invalid={
-            {"MODE SEQ","MODE NSC"},{"UNIT MM","UNIT IN"},{"TYPE STANDARD","TYPE COORDBRK"},
+            {"MODE SEQ","MODE NSC"},{"UNIT MM","UNIT UNKNOWN"},{"TYPE STANDARD","TYPE NONSEQCO"},
             {"N-BK7","MISSING_GLASS"},{"N-BK7 0","N-BK7 1"},{"SURF 2","SURF 9"},
             {"PWAV 2","PWAV 4"},{"ENPD 10","ENPD nan"},{"CURV -0.02","CURV inf"},
             {"DIAM 12.5","DIAM -1"},{"DISZ 5\n","DISZ -2\n"},{"VCYN 0 0 0","VCYN 0 .1 0"},
             {"DISZ INFINITY","DISZ 0"},{"TOFF 0 0 0 0 0 0 0","TOFF 1 0 0 0 0 0 0"},
-            {"ENVD 20 1","ENVD 25 1"},{"FTYP 0","FTYP 3"},{"GLAS N-BK7","GLAS MIRROR"},
-            {"FLAP 0 12.5 0","FLAP 0 10 0"},{"FLAP 0 12.5 0","FLAP 1 12.5 0"}};
+            {"ENVD 20 1","ENVD 25 1"},{"FTYP 0","FTYP 3"},
+            {"FLAP 0 12.5 0","FLAP 0 -1 0"}};
         for(const auto& [from,to]:invalid) {changed=bytes;changed.replace(from,to);rejects(changed,"unsupported/malformed prescription accepted");}
-        for(const auto& extra:{"MNUM 2 1\n","COAT AR\n","PZUP 1 2 1 0\n","UNKNOWN 1\n","SQAP 2 2\n"})
+        for(const auto& extra:{"MNUM 2 1\n","UNKNOWN 1\n","SQAP -2 2\n"})
             rejects(bytes+extra,"unsupported feature silently ignored");
         changed=bytes;changed.replace("STOP\n","");rejects(changed,"missing STOP accepted");
         rejects(bytes.left(bytes.indexOf("SURF 3")),"truncated image endpoint accepted");
         rejects({},"empty file accepted");
+        changed = bytes;
+        changed.replace("DIAM 12.5", "DIAM 3");
+        changed.replace("FLAP 0 12.5 0\n", "");
+        const auto visualDiameter = importZemax(changed);
+        check(spot(visualDiameter.system, visualDiameter.catalog, {}, 9).samples.size() == 3*49,
+              "DIAM alone cannot clip imported rays");
+        changed.replace("SURF 2\n", "CLAP 0 3 0\nSURF 2\n");
+        const auto clipped = importZemax(changed);
+        check(spot(clipped.system, clipped.catalog, {}, 9).samples.size() < 3*49,
+              "Explicit circular aperture clips imported rays");
+        check(serializeProject(deserializeProject(serializeProject(clipped))) == serializeProject(clipped),
+              "Independent aperture and pupil settings persist");
+        changed = bytes;
+        changed.replace("SURF 2\n", "SURF 2\nCOAT AR\n");
+        check(!importZemax(changed).workspace["zemaxImport"].toObject()["warnings"].toArray().isEmpty(),
+              "Coating import produces an explicit warning");
         changed=bytes;changed.replace("ENPD 10","FLOA");
         near(importZemax(changed).system.pupilDiameter,25,1e-12,"FLOA uses physical stop diameter");
         changed=bytes;changed.replace("TOL\nTOFF 0 0 0 0 0 0 0","TOL TOFF 0 0 0 0 0 0 0");
@@ -98,6 +115,57 @@ int main(int argc,char** argv) {
         check(!zemaxAnalysisLimitation(virtualImage).isEmpty(),"virtual image requires explicit analysis limitation");
         changed=bytes;changed.replace("FTYP 0 0 3 3 0 0 0","FTYP 0 0 3 3 0 0 1");
         check(!zemaxAnalysisLimitation(importZemax(changed)).isEmpty(),"afocal flag cannot silently become an ordinary image analysis");
+        auto spherical = imported.system;
+        spherical.fields = {{0,0,1}};
+        spherical.surfaces.resize(1);
+        spherical.surfaces[0].kind = SurfaceKind::Mirror;
+        spherical.surfaces[0].radius = -200;
+        spherical.surfaces[0].material = "AIR";
+        spherical.surfaces[0].conic = -1;
+        spherical.surfaces[0].thickness = -100;
+        check(spherical.validate(imported.catalog).empty(), "Negative image gap validates after a centered mirror");
+        near(paraxial(spherical, imported.catalog, .5875618).bfl, -100, 1e-12, "Mirror has signed back focal distance");
+        near(spot(spherical, imported.catalog, {}, 9).rms, 0, 1e-8, "Parabolic mirror physically focuses a collimated disk");
+        spherical.rayAiming = RayAiming::Legacy;
+        spherical.surfaces[0].radius = 0;
+        spherical.surfaces[0].tilt = {45,0,0};
+        spherical.surfaces[0].thickness = 20;
+        const auto foldedRay = trace(spherical, imported.catalog, {{0,0,-10},{0,0,1},.5875618});
+        check(foldedRay.status == TraceStatus::Complete, "Automatic fold projects onto the new image plane");
+        near(foldedRay.image.y, 20, 1e-9, "Image follows the reflected axis");
+
+        auto intermediate = imported.system;
+        intermediate.stop = 1;
+        intermediate.fields = {{0,0,1}};
+        intermediate.pupilGrid = 9;
+        const auto section = fieldSpots(intermediate, imported.catalog, [] { return false; }, 0).front();
+        const auto primary = intermediate.wavelengths[intermediate.primary].um;
+        const auto marginal = trace(intermediate, imported.catalog,
+            pupilRay(intermediate, imported.catalog, {}, primary, 0, 1), false, 0);
+        const double imageZ = sequentialFrames(intermediate).nominal.at(1).position.z;
+        const double expectedHeight = marginal.exitPoint.y + (imageZ - marginal.exitPoint.z)
+            * marginal.exitDirection.y/marginal.exitDirection.z;
+        const auto measured = std::find_if(section.samples.begin(), section.samples.end(), [&](const SpotSample& ray) {
+            return ray.px == 0 && ray.py == 1 && ray.wavelength == primary;
+        });
+        check(measured != section.samples.end(), "A plane before STOP retains the full system launch aperture");
+        near(measured->image.y, expectedHeight, 1e-12, "Intermediate spot is projected onto the following nominal plane");
+
+        const auto binocular = porroBinocularProject(64,8);
+        validateProject(binocular);
+        for (size_t k=0; k<2; ++k) {
+            const auto channel = configurationProject(binocular,k);
+            const auto& model = channel.system;
+            const auto chief = trace(model, channel.catalog, pupilRay(model,channel.catalog,{},.5875618,0,0));
+            check(chief.status == TraceStatus::Complete && chief.surfaceIndices.size()==10,
+                  "Each Porro channel traces all refractive and reflecting faces");
+            near(chief.exitPoint.x, k == 0 ? -12 : 52, 1e-8, "Porro channels are 64 mm apart at their eyepieces");
+            near(chief.exitDirection.z, 1, 1e-10, "Four prism reflections restore forward direction");
+            const auto offAxis = trace(model, channel.catalog, pupilRay(model,channel.catalog,{0,.01,1},.5875618,0,0));
+            check(offAxis.status==TraceStatus::Complete, "Off-axis binocular chief ray survives");
+            near(offAxis.exitDirection.y / offAxis.exitDirection.z, 8*std::tan(.01*deg), 1e-9,
+                 "Porro folds give upright angular magnification");
+        }
         std::cout<<checks<<" Zemax checks passed\n";
         return 0;
     }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}

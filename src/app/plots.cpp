@@ -317,11 +317,11 @@ void PlotWidget::paintEvent(QPaintEvent*) {
                 .arg(scene && scene->launched ? 100. * n / scene->launched : 0, 0, 'f', 1);
         };
         auto power = [](double v) { return QString::number(v, 'g', 5) + " Вт"; };
-        const QStringList labels = {
+        QStringList labels = {
             "Трассировано лучей",    "Достигло детектора",    "Поглощено телами",
             "Потеряно вне сцены",    "Максимум облучённости", "Средняя облучённость",
             "Мощность на детекторе", "Предел сегментов",      "Время расчёта"};
-        const QStringList values = {scene ? QString::number(scene->launched) : "—",
+        QStringList values = {scene ? QString::number(scene->launched) : "—",
                                     detector ? percentage(detector->hits) : "—",
                                     scene ? percentage(scene->absorbed) : "—",
                                     scene ? percentage(scene->escaped) : "—",
@@ -330,7 +330,11 @@ void PlotWidget::paintEvent(QPaintEvent*) {
                                     detector ? power(detector->totalPower()) : "—",
                                     scene ? power(scene->truncatedPower) : "—",
                                     scene ? QString::number(scene->seconds, 'f', 3) + " с" : "—"};
-        const double gap = std::min(20., (side - 30) / 9);
+        if (scene && scene->bulkAbsorbedPower > 0) {
+            labels.append("Поглощено в объёме");
+            values.append(power(scene->bulkAbsorbedPower));
+        }
+        const double gap = std::min(20., (side - 30) / labels.size());
         const double valueX = std::min(left + 235., width() - 168.);
         for (int i = 0; i < labels.size(); ++i) {
             const double y = top + 29 + i * gap;
@@ -368,7 +372,16 @@ void PlotWidget::paintEvent(QPaintEvent*) {
         };
     };
     targets.clear();
-    if(view==View::Layout && (hasCoordinates(sys) || usesAdvancedSurfaces(sys) || layoutProjection!=0)) {
+    const auto visibleSurface = [&](size_t index) {
+        return index+1 >= size_t(d.layoutStart) && (!d.layoutEnd || index+1 <= size_t(d.layoutEnd));
+    };
+    const auto visibleRayPoint = [&](const RayTrace& path, size_t index) {
+        if (index == 0) return d.layoutStart == 0;
+        if (index > path.surfaceIndices.size()) return d.layoutEnd == 0;
+        return visibleSurface(path.surfaceIndices[index-1]);
+    };
+    if(view==View::Layout && (hasCoordinates(sys) || usesAdvancedSurfaces(sys) ||
+                              layoutProjection!=0 || d.layoutStart>0 || d.layoutEnd>0)) {
         try {
             const auto frames=sequentialFrames(sys,cat);const auto clear=clearSemiDiameters(sys);
             auto xy=[&](Vec3 p){return layoutProjection==0 ? QPointF(p.z,p.y) : layoutProjection==1 ? QPointF(p.z,p.x) : QPointF(p.x,p.y);};
@@ -378,16 +391,17 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             for(size_t i=0;i<sys.surfaces.size();++i) {
                 for(int meridian=0;meridian<2;++meridian) {
                     std::vector<Vec3> line;
-                    for(int k=0;k<=80;++k){const double h=(2.*k/80-1)*clear[i];const auto p=frames.surfaces[i].world({meridian?h:0,meridian?0:h,sag(sys.surfaces[i],meridian?h:0,meridian?0:h)});line.push_back(p);include(p);}
+                    for(int k=0;k<=80;++k){const double h=(2.*k/80-1)*clear[i];const auto p=frames.surfaces[i].world({meridian?h:0,meridian?0:h,sag(sys.surfaces[i],meridian?h:0,meridian?0:h)});line.push_back(p);if (visibleSurface(i)) include(p);}
                     faces.push_back(std::move(line));
                 }
             }
             const double extent=std::max(3.,sys.pupilDiameter);
-            for(Vec3 p:{Vec3{extent,0,0},Vec3{-extent,0,0},Vec3{0,extent,0},Vec3{0,-extent,0}})include(frames.image.world(p));
+            if (!d.layoutEnd) for(Vec3 p:{Vec3{extent,0,0},Vec3{-extent,0,0},Vec3{0,extent,0},Vec3{0,-extent,0}})include(frames.image.world(p));
             std::vector<std::pair<size_t,RayTrace>> rays;
             for(size_t f=0;f<sys.fields.size();++f)for(int j=0;j<std::clamp(d.layoutRays,3,101);++j) {
+                if (d.onlySelectedLayoutField && f != size_t(d.field)) continue;
                 const double h=2.*j/(std::clamp(d.layoutRays,3,101)-1)-1;
-                try {auto path=trace(sys,cat,pupilRay(sys,cat,sys.fields[f],sys.wavelengths[sys.primary].um,layoutProjection==1?h:0,layoutProjection==1?0:h));for(const auto& p:path.points)include(p);rays.push_back({f,std::move(path)});}catch(const std::exception&){}
+                try {auto path=trace(sys,cat,pupilRay(sys,cat,sys.fields[f],sys.wavelengths[sys.primary].um,layoutProjection==1?h:0,layoutProjection==1?0:h));for (size_t k=0;k<path.points.size();++k) if (visibleRayPoint(path,k)) include(path.points[k]);rays.push_back({f,std::move(path)});}catch(const std::exception&){}
             }
             double sx=2.3*std::max({5.,std::abs(xmin),std::abs(xmax)}),sy=2.3*std::max({5.,std::abs(ymin),std::abs(ymax)});
             const double aspect=area.width()/area.height();sx=std::max(sx,sy*aspect);sy=std::max(sy,sx/aspect);
@@ -396,9 +410,9 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             auto project=[&](Vec3 p){const auto a=xy(p);return map(a.x(),a.y());};
             p.save();p.setClipRect(area);
             p.setPen(QPen(QColor("#bdcbd6"),1,Qt::DashLine));
-            QPolygonF axis;for(const auto& f:frames.nominal)axis<<project(f.position);axis<<project(frames.image.position);p.drawPolyline(axis);
+            QPolygonF axis;for(size_t i=0;i<frames.nominal.size();++i) if (visibleSurface(i)) axis<<project(frames.nominal[i].position);if (!d.layoutEnd) axis<<project(frames.image.position);p.drawPolyline(axis);
             for(size_t i=0;i<sys.surfaces.size();++i) {
-                targets.push_back(project(frames.surfaces[i].position));if(d.hidden.contains(int(i)))continue;
+                targets.push_back(project(frames.surfaces[i].position));if(d.hidden.contains(int(i)) || !visibleSurface(i))continue;
                 p.setPen(QPen(int(i)==d.selected?QColor("#ea9c36"):sys.surfaces[i].kind==SurfaceKind::Mirror?QColor("#555c72"):QColor("#3c7aaa"),int(i)==d.selected?3:2));
                 for(size_t j=0;j<2;++j){
                     QPolygonF line;QPainterPath active;bool open=false;
@@ -426,9 +440,9 @@ void PlotWidget::paintEvent(QPaintEvent*) {
                 }
                 if(sys.surfaces[i].coordinates.mode!=CoordinateMode::None){p.setPen(QColor("#9467bd"));p.drawText(project(frames.nominal[i].position)+QPointF(5,-8),QString("CB %1").arg(i+1));}
             }
-            for(const auto& [field,path]:rays){p.setPen(QPen(colors[field%5],1.1));QPolygonF line;for(const auto& point:path.points)line<<project(point);p.drawPolyline(line);}
+            for(const auto& [field,path]:rays){p.setPen(QPen(colors[field%5],1.1));QPolygonF line;for(size_t k=0;k<path.points.size();++k) if (visibleRayPoint(path,k)) line<<project(path.points[k]);p.drawPolyline(line);}
             p.setPen(QPen(QColor("#68a448"),2));
-            for(int j=0;j<2;++j)p.drawLine(project(frames.image.world(j?Vec3{-extent,0,0}:Vec3{0,-extent,0})),project(frames.image.world(j?Vec3{extent,0,0}:Vec3{0,extent,0})));
+            if (!d.layoutEnd) for(int j=0;j<2;++j)p.drawLine(project(frames.image.world(j?Vec3{-extent,0,0}:Vec3{0,-extent,0})),project(frames.image.world(j?Vec3{extent,0,0}:Vec3{0,extent,0})));
             p.restore();p.setPen(QColor("#20364d"));p.drawText(QRectF(area.left()+8,area.top()+4,area.width()-16,36),usesAdvancedSurfaces(sys)?"Глобальная проекция · цвет — апертура · чёрный — экран · пунктир — механический контур":"Глобальная проекция · CB — преобразование координат · зелёный — локальное изображение");
         }catch(const std::exception& e){p.setPen(QColor("#9b392e"));p.drawText(area,Qt::AlignCenter|Qt::TextWordWrap,QString::fromUtf8(e.what()));}
         return;
@@ -468,7 +482,12 @@ void PlotWidget::paintEvent(QPaintEvent*) {
                 const double y0=levels[band],y1=levels[band+1],mid=(y0+y1)/2;
                 size_t previous=SIZE_MAX;
                 for(size_t i=0;i<sys.surfaces.size();++i) {
-                    if(sys.surfaces[i].kind!=SurfaceKind::Refract || std::abs(mid)>clear[i])continue;
+                    if (sys.surfaces[i].kind != SurfaceKind::Refract) continue;
+                    // An air boundary ends the glass even if this band lies outside its face.
+                    if (std::abs(mid) > clear[i]) {
+                        if (sys.surfaces[i].material == "AIR") previous = SIZE_MAX;
+                        continue;
+                    }
                     if(previous!=SIZE_MAX && sys.surfaces[previous].material!="AIR" &&
                        !d.hidden.contains(int(previous)) && !d.hidden.contains(int(i))) {
                         QPolygonF region;
@@ -518,7 +537,8 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             }
         }
         if (d.error.isEmpty()) for (size_t fi = 0; fi < sys.fields.size(); ++fi) {
-            p.setPen(QPen(colors[fi % 5], 1.1));
+            if (d.onlySelectedLayoutField && fi != size_t(d.field)) continue;
+            p.setPen(QPen(colors[fi % 5], lineWidth));
             const int rays = std::clamp(d.layoutRays,3,101);
             for (int j = 0; j < rays; ++j) {
                 RayTrace t;
@@ -557,7 +577,9 @@ void PlotWidget::paintEvent(QPaintEvent*) {
                 p.drawLine(QPointF(legend.left() + 10, y), QPointF(legend.left() + 30, y));
                 p.setPen(QColor("#7a8b9a"));
                 p.drawText(QRectF(legend.left() + 38, y - 7, 100, 14),
-                           QString::number(sys.fields[i].y, 'g', 3) + " " + QString::fromUtf8(fieldUnit(sys.fieldType)));
+                           (sys.fields[i].x == 0 ? QString::number(sys.fields[i].y, 'g', 3)
+                               : QString("(%1, %2)").arg(sys.fields[i].x, 0, 'g', 3).arg(sys.fields[i].y, 0, 'g', 3))
+                               + " " + QString::fromUtf8(fieldUnit(sys.fieldType)));
             }
             p.setPen(QColor("#d75351"));
             p.drawText(map(verts[sys.stop], sys.surfaces[sys.stop].semiDiameter + 5) +
@@ -571,9 +593,18 @@ void PlotWidget::paintEvent(QPaintEvent*) {
         if (d.spots.empty())
             return;
         const auto& sp = d.spots.at(std::min(size_t(d.field), d.spots.size() - 1));
-        if (!std::isfinite(sp.rms)) {p.drawText(area,Qt::AlignCenter,"Нет мощности на изображении · RMS не определён"); return;}
-        double limit = std::max(.001, sp.maxRadius * 1.15) * 1000;
-        auto map = axes(-limit, limit, -limit, limit, "X, мкм", "Y, мкм · полихроматическое пятно");
+        if (!std::isfinite(sp.rms)) {
+            p.drawText(area, Qt::AlignCenter, QString("%1 · %2 из %3 лучей · RMS недоступен")
+                       .arg(sp.traceFailed() ? "Ошибка трассировки" : "Нет мощности")
+                       .arg(sp.samples.size()).arg(sp.launched));
+            return;
+        }
+        const double units = spotInMillimeters ? 1 : 1000;
+        const QString unit = spotInMillimeters ? "мм" : "мкм";
+        const double limit = std::max(.001, sp.maxRadius * 1.15) * units;
+        const double aspect = std::max(.01, area.width() / std::max(1., area.height()));
+        const double lx = limit * std::max(1., aspect), ly = limit * std::max(1., 1/aspect);
+        auto map = axes(-lx, lx, -ly, ly, "X, " + unit, "Y, " + unit + " · пятно");
         p.save();
         p.setClipRect(area);
         for (const auto& sample : sp.samples) {
@@ -581,17 +612,24 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             for (size_t i = 0; i < sys.wavelengths.size(); ++i)
                 if (std::abs(sys.wavelengths[i].um - sample.wavelength) < 1e-9)
                     wave = i;
-            p.setPen(colors[wave % 5]);
-            p.drawPoint(map((sample.image.x - sp.centroid.x) * 1000,
-                            (sample.image.y - sp.centroid.y) * 1000));
+            p.setPen(Qt::NoPen);
+            p.setBrush(colors[wave % 5]);
+            p.drawEllipse(map((sample.image.x - sp.centroid.x) * units,
+                              (sample.image.y - sp.centroid.y) * units), markerRadius, markerRadius);
         }
         p.restore();
         p.setPen(QColor("#637b8e"));
         p.drawText(QRectF(area.left() + 10, area.top() + 8, 350, 20),
-                   QString("RMS %1 мкм · %2 / %3 лучей")
-                       .arg(sp.rms * 1000, 0, 'f', 3)
-                       .arg(sp.samples.size())
-                       .arg(sp.launched));
+                   (sp.traceFailed() ? QString("Ошибка трассировки · RMS недоступен")
+                                     : QString("RMS %1 %2").arg(sp.rms * units, 0, 'g', 5).arg(unit))
+                       + QString(" · лучи %1/%2").arg(sp.samples.size()).arg(sp.launched));
+        if (sp.samples.size() < sp.launched) {
+            p.drawText(QRectF(area.left()+10, area.top()+28, area.width()-20, 20),
+                       QString("Отсечено %1 · промахов %2 · ПВО %3 · не наведено %4%5")
+                       .arg(sp.launched-sp.samples.size()-sp.missed-sp.totalInternalReflection-sp.invalid)
+                       .arg(sp.missed).arg(sp.totalInternalReflection).arg(sp.invalid)
+                       .arg(sp.chiefFailed ? " · не прошёл главный луч" : ""));
+        }
     } else if (view == View::Fan) {
         if (!d.fanError.isEmpty()) {
             p.drawText(area, Qt::AlignCenter | Qt::TextWordWrap, d.fanError);
@@ -612,7 +650,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
         p.setFont(small);
         for (size_t wave = 0; wave < fan.wavelengths.size(); ++wave) {
             double x = 58 + wave * 110;
-            p.setPen(QPen(colors[wave % 5], 1.6));
+            p.setPen(QPen(colors[wave % 5], lineWidth));
             p.drawLine(QPointF(x, 49), QPointF(x + 20, 49));
             p.setPen(QColor("#637b8e"));
             p.drawText(QRectF(x + 25, 41, 82, 18),
@@ -689,7 +727,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             QPolygonF poly;
             for (auto point : samples)
                 poly << map(point.x(), point.y());
-            p.setPen(QPen(colors[0], 1.6));
+            p.setPen(QPen(colors[0], lineWidth));
             p.save();p.setClipRect(area);p.drawPolyline(poly);p.restore();
         } else {
             const double side = std::min(area.height(), area.width() * .65);
@@ -744,7 +782,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             auto& mtf = a ? df.mtfY : df.mtfX;
             for (size_t i = 0; i < mtf.size(); ++i)
                 line << map(df.frequency[i], mtf[i]);
-            p.setPen(QPen(colors[a], 1.6));
+            p.setPen(QPen(colors[a], lineWidth));
             p.drawPolyline(line);
         }
         p.restore();
@@ -821,19 +859,41 @@ void PlotWidget::paintEvent(QPaintEvent*) {
                        .arg(view == View::Detector ? "Вт/мм²" : "")
                        .arg(summary));
     } else if (view == View::RMS) {
-        double limit = 1;
-        for (auto& sp : d.spots)
-            limit = std::max(limit, sp.rms * 1000 * 1.2);
-        auto map = axes(0, std::max(1., double(d.spots.size() - 1)), 0, limit, "Номер поля зрения",
+        double limit = 1, maxField = 0;
+        std::vector<size_t> order;
+        for (size_t i = 0; i < d.spots.size(); ++i) {
+            const auto& spot = d.spots[i];
+            if (!spot.traceFailed() && std::isfinite(spot.rms)) limit = std::max(limit, spot.rms * 1200);
+            maxField = std::max(maxField, std::hypot(sys.fields[i].x, sys.fields[i].y));
+            order.push_back(i);
+        }
+        const auto coordinate = [&](size_t i) { return std::hypot(sys.fields[i].x, sys.fields[i].y); };
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return coordinate(a) < coordinate(b); });
+        auto map = axes(0, std::max(1e-3, maxField * 1.12), 0, limit,
+                        "Радиальное поле, " + QString::fromUtf8(fieldUnit(sys.fieldType)),
                         "Полихроматический RMS, мкм");
         QPolygonF line;
-        p.setPen(QPen(colors[0],1.6));
-        p.setBrush(colors[0]);
-        for (size_t i=0; i<d.spots.size(); ++i) {
-            if (!std::isfinite(d.spots[i].rms)) {p.drawPolyline(line); line.clear(); continue;}
-            line << map(i,d.spots[i].rms*1000);
-            p.drawEllipse(line.back(),3,3);
+        for (const size_t i : order) {
+            const auto& spot = d.spots[i];
+            const bool valid = !spot.traceFailed() && std::isfinite(spot.rms);
+            p.setPen(QPen(colors[0], lineWidth));
+            p.setBrush(colors[0]);
+            if (!valid) {
+                p.drawPolyline(line);
+                line.clear();
+            }
+            const auto point = map(coordinate(i), valid ? spot.rms*1000 : limit*.07);
+            if (valid) {
+                line << point;
+                p.drawEllipse(point, markerRadius+1, markerRadius+1);
+            }
+            if (!valid || spot.samples.size() < spot.launched) {
+                p.setPen(valid ? QColor("#735000") : QColor("#962719"));
+                p.drawText(point + QPointF(6, -6), QString("%1%2/%3")
+                           .arg(valid ? "" : "Ошибка · ").arg(spot.samples.size()).arg(spot.launched));
+            }
         }
+        p.setPen(QPen(colors[0], lineWidth));
         p.drawPolyline(line);
     } else if (view == View::DetectorProfile) {
         if (!d.scene || d.detectorStats.empty()) {

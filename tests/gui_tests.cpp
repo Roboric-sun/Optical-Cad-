@@ -64,6 +64,7 @@ size_t lmGUIChecks(Window&, const QString&);
 size_t coordinateGUIChecks(Window&, const QString&);
 size_t surfaceShapeGUIChecks(Window&, const QString&);
 size_t auditGUIChecks(Window&);
+size_t coatingGUIChecks(Window&);
 size_t studyGUIChecks(Window&,const QString&);
 int main(int argc, char** argv) {
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
@@ -384,6 +385,7 @@ int main(int argc, char** argv) {
         checks += int(surfaceShapeGUIChecks(w, dir));
         checks += int(studyGUIChecks(w, dir));
         checks += int(auditGUIChecks(w));
+        checks += int(coatingGUIChecks(w));
         w.hide();
         std::cout << checks << " GUI and persistence checks passed\n";
         return 0;

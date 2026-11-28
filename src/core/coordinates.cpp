@@ -1,8 +1,19 @@
 #include "optics/model.hpp"
 #include <algorithm>
 namespace optics {
+bool autoReflectAxis(const SequentialSystem& s) {
+    return !s.signedMirrorSpacing &&
+        std::none_of(s.surfaces.begin(), s.surfaces.end(), [](const Surface& a) {
+            return a.coordinates.mode != CoordinateMode::None;
+        });
+}
 bool hasCoordinates(const SequentialSystem& s) {
-    return std::any_of(s.surfaces.begin(),s.surfaces.end(),[](const auto& a){return a.coordinates.mode!=CoordinateMode::None;});
+    const bool automatic = autoReflectAxis(s);
+    return s.objectTilt.norm2() != 0 || s.imageTilt.norm2() != 0 ||
+        std::any_of(s.surfaces.begin(), s.surfaces.end(), [automatic](const Surface& a) {
+        return a.coordinates.mode != CoordinateMode::None ||
+               (automatic && a.kind == SurfaceKind::Mirror && (a.tilt.norm2() != 0 || a.decenter.norm2() != 0));
+    });
 }
 SequentialFrames sequentialFrames(const SequentialSystem& s,const Catalog& c) {
     return s.solves.empty()?sequentialFrames(s):sequentialFrames(resolvedSystem(s,c));
@@ -10,6 +21,8 @@ SequentialFrames sequentialFrames(const SequentialSystem& s,const Catalog& c) {
 SequentialFrames sequentialFrames(const SequentialSystem& s) {
     if(!s.solves.empty())return sequentialFrames(resolvedSystem(s));
     SequentialFrames out;RigidFrame axis;
+    const bool automatic = autoReflectAxis(s);
+    bool reflected = false;
     for(size_t i=0;i<s.surfaces.size();++i) {
         const auto& a=s.surfaces[i];const auto& change=a.coordinates;
         if(int(change.mode)<0 || int(change.mode)>3 || int(change.order)<0 || int(change.order)>1 ||
@@ -24,15 +37,32 @@ SequentialFrames sequentialFrames(const SequentialSystem& s) {
                 if(change.mode==CoordinateMode::ReturnFrame)axis=target;else axis.basis=target.basis;
             }
             auto local=RigidFrame::fromPose({change.shift,change.tilt});
+            if (a.coordinateOnly && change.order == CoordinateOrder::TranslateThenTilt) {
+                const auto rx = RigidFrame::fromPose({{}, {change.tilt.x,0,0}});
+                const auto ry = RigidFrame::fromPose({{}, {0,change.tilt.y,0}});
+                const auto rz = RigidFrame::fromPose({{}, {0,0,change.tilt.z}});
+                local.basis = rx.compose(ry).compose(rz).basis;
+            }
             if(change.order==CoordinateOrder::TiltThenTranslate)local.position=local.rotate(change.shift);
             axis=axis.compose(local);
         }
         out.nominal.push_back(axis);
         out.surfaces.push_back(axis.compose(RigidFrame::fromPose({a.decenter,a.tilt})));
-        axis.position=axis.world({0,0,a.thickness});
+        if (automatic && a.kind == SurfaceKind::Mirror) {
+            const auto& mirror = out.surfaces.back();
+            const Vec3 normal = mirror.basis[2];
+            const Vec3 incoming = axis.basis[2];
+            if (const double denominator = normal.dot(incoming); std::abs(denominator) > 1e-12)
+                axis.position = axis.position + incoming * (normal.dot(mirror.position - axis.position) / denominator);
+            const Vec3 x = reflect(axis.basis[0], normal);
+            const Vec3 z = reflect(incoming, normal);
+            axis.basis = {x, z.cross(x).unit(), z};
+            reflected = !reflected;
+        }
+        axis.position=axis.world({0,0,automatic && reflected ? std::abs(a.thickness) : a.thickness});
         if(!finite(axis.position))throw std::invalid_argument("Переполнение координат поверхности");
     }
-    axis.position=axis.world({0,0,s.defocus});if(!finite(axis.position))throw std::invalid_argument("Переполнение положения изображения");out.image=axis;
+    axis.position=axis.world({0,0,s.defocus});if(!finite(axis.position))throw std::invalid_argument("Переполнение положения изображения");out.image=axis.compose(RigidFrame::fromPose({{},s.imageTilt}));
     return out;
 }
 DifferentialFirstOrder differentialFirstOrder(const SequentialSystem& source,const Catalog& c,double wavelength,double step) {

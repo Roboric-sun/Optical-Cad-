@@ -45,7 +45,7 @@ RayFan rayFan(const SequentialSystem& sys, const Catalog& cat, Field field, int 
     }
     return out;
 }
-static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid) {
+static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid, size_t through = SIZE_MAX) {
     const auto& sys=geometry.system;
     const auto& cat=geometry.catalog;
     if (grid == 0)
@@ -53,24 +53,56 @@ static Spot preparedSpot(const PreparedTrace& geometry, Field field, int grid) {
     if (grid < 3 || grid > 65)
         throw std::invalid_argument("Pupil grid out of range");
     const auto angles = angularField(sys,cat,field);
+    const bool intermediate = through < sys.surfaces.size()-1;
+    const auto traceSample = [&](Ray ray, bool aperture) {
+        auto path = geometry.trace(ray, !intermediate, through, aperture);
+        if (intermediate && path.status == TraceStatus::Complete) {
+            const auto& frame = geometry.frames.nominal.at(through+1);
+            const double axialSlope = frame.inverseRotate(path.exitDirection).z;
+            if (std::abs(axialSlope) < 1e-12) {
+                path.status = TraceStatus::Miss;
+                return path;
+            }
+            const double travel = -frame.local(path.exitPoint).z / axialSlope;
+            if (travel < -1e-7) {
+                path.status = TraceStatus::Miss;
+                return path;
+            }
+            path.image = path.exitPoint + path.exitDirection * travel;
+            path.imageLocal = frame.local(path.image);
+        }
+        return path;
+    };
     Spot out;
     double total = 0;
-    for (auto wave : sys.wavelengths)
+    const auto recordFailure = [&](TraceStatus status) {
+        if (status == TraceStatus::Miss) ++out.missed;
+        else if (status == TraceStatus::TotalInternalReflection) ++out.totalInternalReflection;
+        else if (status == TraceStatus::Invalid) ++out.invalid;
+    };
+    for (auto wave : sys.wavelengths) {
+        const auto chief = traceSample(geometry.aim(angles,wave.um,0,0), false);
+        out.chiefFailed |= chief.status != TraceStatus::Complete;
+        if (wave.um == sys.wavelengths[sys.primary].um && chief.status == TraceStatus::Complete)
+            out.chiefImage = geometry.local || intermediate ? chief.imageLocal : chief.image;
         for (int iy = 0; iy < grid; ++iy)
             for (int ix = 0; ix < grid; ++ix) {
                 double px = 2.0 * ix / (grid - 1) - 1, py = 2.0 * iy / (grid - 1) - 1;
                 if (px * px + py * py > 1 + 1e-12)
                     continue;
                 ++out.launched;
-                auto t = geometry.trace(geometry.aim(angles, wave.um, px, py));
-                if (t.status != TraceStatus::Complete)
+                auto t = traceSample(geometry.aim(angles, wave.um, px, py), true);
+                if (t.status != TraceStatus::Complete) {
+                    recordFailure(t.status);
                     continue;
+                }
                 double p = t.power * wave.weight;
-                const auto image=geometry.local?t.imageLocal:t.image;
+                const auto image=geometry.local || intermediate ? t.imageLocal : t.image;
                 out.samples.push_back({px, py, wave.um, image, p});
                 out.centroid = out.centroid + image * p;
                 total += p;
             }
+    }
     if (total <= 0) {
         out.rms = out.maxRadius = std::numeric_limits<double>::quiet_NaN();
         out.centroid = {out.rms, out.rms, out.rms};
@@ -91,14 +123,14 @@ Spot spot(const SequentialSystem& sys, const Catalog& cat, Field field, int grid
 }
 
 std::vector<Spot> fieldSpots(const SequentialSystem& sys, const Catalog& cat,
-                            const std::function<bool()>& cancelled) {
-    if (!sys.solves.empty()) return fieldSpots(resolvedSystem(sys,cat),cat,cancelled);
+                            const std::function<bool()>& cancelled, size_t through) {
+    if (!sys.solves.empty()) return fieldSpots(resolvedSystem(sys,cat),cat,cancelled,through);
     const PreparedTrace geometry(sys,cat);
     std::vector<Spot> results;
     results.reserve(sys.fields.size());
     for (auto f : sys.fields) {
         if (cancelled()) return {};
-        results.push_back(preparedSpot(geometry,f,sys.pupilGrid));
+        results.push_back(preparedSpot(geometry,f,sys.pupilGrid,through));
     }
     return results;
 }
@@ -126,10 +158,15 @@ static std::optional<WaveSample> waveSample(const PreparedTrace& geometry, Field
     return WaveSample{px, py, opd, t.power};
 }
 static void requireWaveOptics(const SequentialSystem& s) {
+    if (s.inputStokes || std::any_of(s.surfaces.begin(), s.surfaces.end(),
+            [](const Surface& surface) { return !surface.coating.empty(); }))
+        throw std::invalid_argument("OPD/PSF/MTF с покрытиями и поляризацией требуют векторного волнового расчёта");
     if (hasCoordinates(s) || usesAdvancedSurfaces(s))
         throw std::invalid_argument("OPD/PSF/MTF этих профилей/масок/координат ещё не аттестованы; используйте геометрический анализ");
 }
 Wavefront wavefront(const SequentialSystem& s, const Catalog& c, Field f, int grid) {
+    if (std::any_of(s.surfaces.begin(), s.surfaces.end(), [](const Surface& a) { return a.idealFocalLength != 0; }))
+        throw std::invalid_argument("Волновой фронт идеальной параксиальной линзы не поддерживается");
     if (!s.solves.empty()) return wavefront(resolvedSystem(s, c), c, f, grid);
     if (grid < 3 || grid > 129) throw std::invalid_argument("Wavefront grid must be 3–129");
     requireWaveOptics(s);
@@ -212,6 +249,8 @@ static void fft2(std::vector<Complex>& a, int n) {
     }
 }
 Diffraction diffraction(const SequentialSystem& s, const Catalog& c, Field f, int n) {
+    if (std::any_of(s.surfaces.begin(), s.surfaces.end(), [](const Surface& a) { return a.idealFocalLength != 0; }))
+        throw std::invalid_argument("Дифракция идеальной параксиальной линзы не поддерживается");
     if (!s.solves.empty()) return diffraction(resolvedSystem(s, c), c, f, n);
     requireWaveOptics(s);
     if (s.primary >= s.wavelengths.size()) throw std::invalid_argument("Primary wavelength does not exist");
@@ -274,6 +313,8 @@ Diffraction diffraction(const SequentialSystem& s, const Catalog& c, Field f, in
 }
 Diffraction polychromaticDiffraction(const SequentialSystem& sys, const Catalog& c, Field field,
                                     int size, int grid) {
+    if (std::any_of(sys.surfaces.begin(), sys.surfaces.end(), [](const Surface& a) { return a.idealFocalLength != 0; }))
+        throw std::invalid_argument("Дифракция идеальной параксиальной линзы не поддерживается");
     auto s = resolvedSystem(sys, c);
     requireWaveOptics(s);
     if (size < 32 || size > 128 || (size & (size - 1)) || grid < size / 2 + 1 || grid > 65)

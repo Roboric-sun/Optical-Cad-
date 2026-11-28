@@ -1,5 +1,6 @@
 #pragma once
 #include "math.hpp"
+#include "coatings.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -8,6 +9,29 @@
 #include <vector>
 
 namespace optics {
+struct ThermalIndexData {
+    double d0 = 0, d1 = 0, d2 = 0, e0 = 0, e1 = 0, lambdaTk = 0, referenceC = 20;
+    bool hasCoefficients() const { return d0 != 0 || d1 != 0 || d2 != 0 || e0 != 0 || e1 != 0; }
+};
+struct InternalTransmission {
+    double wavelengthUm, transmission, thicknessMm;
+};
+inline constexpr size_t maximumTransmissionPoints = 100;
+inline constexpr size_t maximumCatalogMaterials = 10000;
+struct MaterialOrigin {
+    std::string source, sha256;
+};
+struct MaterialData {
+    MaterialOrigin origin;
+    std::optional<ThermalIndexData> thermal;
+    std::optional<double> expansionPpm;
+    bool ignoreExpansion = false;
+    std::vector<InternalTransmission> transmission;
+    bool empty() const {
+        return origin.source.empty() && origin.sha256.empty() && !thermal && !expansionPpm &&
+               !ignoreExpansion && transmission.empty();
+    }
+};
 struct Material {
     std::string name = "AIR";
     std::array<double, 3> b{}, c{};
@@ -17,6 +41,8 @@ struct Material {
     std::array<double, 6> schott{}; // n² = a0 + a1 λ² + a2 λ^-2 + ... + a5 λ^-8
     double indexOffset=0; // wavelength independent manufacturing Δn, applied after dispersion
     double index(double wavelength_um) const;
+    MaterialData data{};
+    double absorptionPerMm(double wavelengthUm) const;
 };
 class Catalog {
   public:
@@ -24,8 +50,16 @@ class Catalog {
     std::vector<Material> materials;
     const Material& get(const std::string& name) const;
     void add(Material material);
-    void importAGF(const std::string& text); // AGF Schott (1), Sellmeier 1 (2)
+    void importAGF(const std::string& text, const MaterialOrigin& origin = {}); // Schott (1), Sellmeier 1 (2)
 };
+struct Coating {
+    std::vector<FilmLayer> layers;
+    std::optional<LinearPolarizer> polarizer = std::nullopt;
+    bool empty() const { return layers.empty() && !polarizer; }
+};
+void validateCoating(const Coating&, const Catalog&, std::span<const double> wavelengths);
+FilmResponse coatingResponse(const Coating&, const Catalog&, double n0, double ns,
+                             double cosine, double wavelength, bool reverse = false);
 enum class SurfaceKind { Refract, Mirror, Stop };
 enum class CoordinateMode { None, Relative, ReturnOrientation, ReturnFrame };
 enum class CoordinateOrder { TranslateThenTilt, TiltThenTranslate };
@@ -54,7 +88,13 @@ struct Surface {
     SurfaceProfile profile=SurfaceProfile::Standard;
     double rotationRadius=0; // toroid X curvature at vertex, zero means flat X
     SurfaceAperture aperture;
+    bool clipSemiDiameter = true; // native projects retain their mechanical aperture
+    double clearRadius = 0; // optional independent circular aperture
+    double obscurationInner = 0, obscurationOuter = 0; // explicit annular blocking mask
+    bool coordinateOnly = false; // no optical interaction at a coordinate break
+    double idealFocalLength = 0; // thin paraxial lens in its local frame
     std::array<double,7> xySag{}; // x², xy, y², x³, x²y, xy², y³; flat-base Cartesian sag
+    Coating coating{};
 };
 struct Field {
     double x = 0, y = 0, weight = 1;
@@ -84,6 +124,7 @@ struct ParameterSolve {
     size_t field = 0, wavelength = SIZE_MAX; // SIZE_MAX follows the primary wavelength
     double pupil = 1; // signed normalized meridional pupil coordinate, [-1,1]
 };
+enum class RayAiming { Legacy, Off, Paraxial, Real };
 struct SequentialSystem {
     std::string name = "Двояковыпуклая линза";
     std::vector<Surface> surfaces;
@@ -94,6 +135,12 @@ struct SequentialSystem {
     int pupilGrid = 17;
     std::vector<ParameterSolve> solves;
     FieldType fieldType = FieldType::Angle;
+    RayAiming rayAiming = RayAiming::Legacy;
+    Vec3 objectTilt, imageTilt;
+    int pupilApodization = 0;
+    double apodizationFactor = 0;
+    bool signedMirrorSpacing = false; // fixed-axis signed gaps in imported prescriptions
+    std::optional<Vec3> inputStokes = std::nullopt;
     double imageZ() const;
     double imageZ(const Catalog&) const;
     std::vector<double> vertices() const;
@@ -102,6 +149,7 @@ struct SequentialSystem {
     static SequentialSystem demo();
 };
 bool hasCoordinates(const SequentialSystem&);
+bool autoReflectAxis(const SequentialSystem&);
 bool hasAnamorphicSurfaces(const SequentialSystem&);
 bool hasAdvancedApertures(const SequentialSystem&);
 bool usesAdvancedSurfaces(const SequentialSystem&);
@@ -139,14 +187,18 @@ void reindexSolves(SequentialSystem&, const std::vector<size_t>& oldToNew, const
 struct Ray {
     Vec3 origin, direction{0, 0, 1};
     double wavelength = 0.5875618, power = 1;
+    std::optional<Polarization> polarization = std::nullopt;
 };
 enum class TraceStatus { Complete, Miss, Vignetted, TotalInternalReflection, Invalid };
 struct RayTrace {
     TraceStatus status = TraceStatus::Invalid;
     std::vector<Vec3> points;
+    std::vector<size_t> surfaceIndices; // one per surface intersection, between launch and image points
     Vec3 exitPoint, exitDirection, image, imageLocal;
     double opl = 0, power = 1, index = 1;
     size_t failedSurface = 0;
+    std::optional<Polarization> exitPolarization = std::nullopt;
+    double bulkAbsorbedPower = 0;
 };
 struct SurfaceHit {
     Vec3 point, normal;
@@ -167,6 +219,7 @@ Ray pupilRay(const SequentialSystem&, const Catalog&, Field, double wavelength, 
              double py);
 struct Paraxial {
     double efl = 0, bfl = 0, fNumber = 0;
+    double workingFNumber = 0;
     std::array<double, 4> matrix{};
 };
 Paraxial paraxial(const SequentialSystem&, const Catalog&, double wavelength);
@@ -185,11 +238,20 @@ struct SpotSample {
 struct Spot {
     std::vector<SpotSample> samples;
     Vec3 centroid;
+    std::optional<Vec3> chiefImage;
     double rms = 0, maxRadius = 0;
     size_t launched = 0;
+    size_t missed = 0, totalInternalReflection = 0, invalid = 0;
+    bool chiefFailed = false;
+    bool traceFailed() const {
+        return chiefFailed || (launched && missed + totalInternalReflection + invalid > launched / 10);
+    }
 };
 Spot spot(const SequentialSystem&, const Catalog&, Field, int grid = 0);
-std::vector<Spot> fieldSpots(const SequentialSystem&, const Catalog&, const std::function<bool()>& cancelled);
+// Measure on the normal image plane, or on the nominal plane after a
+// selected surface while keeping the aperture and ray launching of the full system.
+std::vector<Spot> fieldSpots(const SequentialSystem&, const Catalog&,
+                             const std::function<bool()>& cancelled, size_t through = SIZE_MAX);
 struct WaveSample {
     double px = 0, py = 0, opd = 0, power = 0;
 };
@@ -297,6 +359,7 @@ struct SceneObject {
     double radius1 = 35, radius2 = -35, reflectivity = 0.95;
     std::string material = "N-BK7";
     int nx = 48, ny = 48;
+    Coating coating{};
 };
 // Isosceles triangle in local X/Z, extruded along Y. Base at -Z, apex at +Z.
 // Apex angle = 2 atan(size.x / (2 size.z)); positions are local millimetres.
@@ -311,6 +374,7 @@ struct Source {
     SourceShape shape = SourceShape::Point;
     Distribution distribution = Distribution::Cone;
     double width = 2, height = 2, coneAngle = 12, power = 1, wavelength = 0.5875618;
+    std::optional<Vec3> inputStokes = std::nullopt;
 };
 struct Scene {
     std::string name = "Светодиодный осветитель";
@@ -349,6 +413,7 @@ struct SceneTrace {
     double launchedPower = 0, detectedPower = 0, absorbedPower = 0, escapedPower = 0,
            truncatedPower = 0, seconds = 0;
     bool cancelled = false;
+    double bulkAbsorbedPower = 0; // included in absorbedPower
 };
 SceneTrace traceScene(const Scene&, const Catalog&,
                       std::function<bool(size_t, size_t)> progress = {});

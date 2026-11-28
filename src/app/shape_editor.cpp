@@ -1,6 +1,7 @@
 #include "shape_editor.hpp"
 #include "number_input.hpp"
 #include <QComboBox>
+#include <QCheckBox>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
@@ -59,6 +60,24 @@ ShapeEditor::ShapeEditor(const Project& p, size_t index, QWidget* parent)
     layout->addRow("Радиус вращения тора Rx, мм", rotation_);
     semi_ = spin("mechanicalSemiDiameter", s.semiDiameter, .000001, 1e5);
     layout->addRow("Механический полудиаметр, мм", semi_);
+    clipDiameter_ = new QCheckBox("Виньетировать по механическому полудиаметру");
+    clipDiameter_->setChecked(s.clipSemiDiameter);
+    layout->addRow(clipDiameter_);
+    clearRadius_ = spin("clearRadius", s.clearRadius, 0, 1e5);
+    layout->addRow("Радиус явной апертуры, мм (0 — без ограничения)", clearRadius_);
+    auto* asphere = new QWidget;
+    auto* asphereForm = new QFormLayout(asphere);
+    for (size_t i = 0; i < even_.size(); ++i) {
+        even_[i] = new QLineEdit(QString::number(s.asphere[i], 'g', 17));
+        asphereForm->addRow(QString("A%1").arg(2*i+4), even_[i]);
+    }
+    auto* showAsphere = new QCheckBox("Коэффициенты чётной асферики");
+    const bool hasAsphere = std::any_of(s.asphere.begin(), s.asphere.end(), [](double a) { return a != 0; });
+    showAsphere->setChecked(hasAsphere);
+    asphere->setVisible(hasAsphere);
+    connect(showAsphere, &QCheckBox::toggled, asphere, &QWidget::setVisible);
+    layout->addRow(showAsphere);
+    layout->addRow(asphere);
     aperture_ = new QComboBox;
     aperture_->setObjectName("surfaceAperture");
     aperture_->addItems({"Круг", "Эллипс", "Прямоугольник"});
@@ -130,6 +149,13 @@ Surface ShapeEditor::surface() const {
             throw std::invalid_argument("Коэффициент XY должен быть конечным числом");
     }
     s.semiDiameter = read(semi_, s.semiDiameter);
+    s.clipSemiDiameter = clipDiameter_->isChecked();
+    s.clearRadius = read(clearRadius_, s.clearRadius);
+    for (size_t i = 0; i < even_.size(); ++i) {
+        bool ok = false;
+        s.asphere[i] = uiNumber(even_[i]->text(), &ok);
+        if (!ok) throw std::invalid_argument("Коэффициент асферики должен быть конечным числом");
+    }
     s.aperture.shape = ApertureShape(aperture_->currentIndex());
     s.aperture.halfX = read(x_, s.aperture.halfX);
     s.aperture.halfY = read(y_, s.aperture.halfY);

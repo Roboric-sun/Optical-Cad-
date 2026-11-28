@@ -1,6 +1,7 @@
 #include "optics/model.hpp"
 #include "prepared_trace.hpp"
 #include <limits>
+#include <algorithm>
 
 namespace optics {
 double SequentialSystem::imageZ(const Catalog& c) const {
@@ -12,19 +13,13 @@ std::vector<double> SequentialSystem::vertices(const Catalog& c) const {
 double SequentialSystem::imageZ() const {
     if(hasCoordinates(*this))throw std::invalid_argument("У локального изображения нет единой глобальной Z; используйте sequentialFrames().image");
     if (!solves.empty()) return resolvedSystem(*this).imageZ();
-    double z = defocus;
-    for (auto& s : surfaces)
-        z += s.thickness;
-    return z;
+    return sequentialFrames(*this).image.position.z;
 }
 std::vector<double> SequentialSystem::vertices() const {
     if (!solves.empty()) return resolvedSystem(*this).vertices();
     std::vector<double> out;
-    double z = 0;
-    for (auto& s : surfaces) {
-        out.push_back(z);
-        z += s.thickness;
-    }
+    for (const auto& frame : sequentialFrames(*this).nominal)
+        out.push_back(frame.position.z);
     return out;
 }
 SequentialSystem SequentialSystem::demo() {
@@ -47,20 +42,23 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
         catch (const std::exception& e) { return {e.what()}; }
     }
     std::vector<std::string> out;
+    if (inputStokes && !validStokes(*inputStokes)) out.push_back("Некорректный входной вектор Стокса");
     if (surfaces.empty() || surfaces.size() > 500)
         out.push_back("Нужно от 1 до 500 поверхностей");
     if (stop >= surfaces.size())
         out.push_back("Диафрагма не существует");
     if (!std::isfinite(pupilDiameter) || pupilDiameter <= 0 || pupilDiameter > 1e5)
         out.push_back("Некорректный диаметр зрачка");
-    if (!std::isfinite(objectDistance) || objectDistance < 0 || !std::isfinite(defocus))
+    if (!std::isfinite(objectDistance) || objectDistance < 0 || !std::isfinite(defocus) ||
+        !finite(objectTilt) || !finite(imageTilt) || pupilApodization < 0 || pupilApodization > 2 ||
+        !std::isfinite(apodizationFactor) || apodizationFactor < 0)
         out.push_back("Некорректное положение объекта / дефокус");
     if (fields.empty() || fields.size() > 50 || wavelengths.empty() || wavelengths.size() > 20 ||
         primary >= wavelengths.size())
         out.push_back("Некорректные поля или длины волн");
     if (pupilGrid < 3 || pupilGrid > 65)
         out.push_back("Сетка зрачка должна быть 3…65");
-    if(usesPhysicalStop(*this) && fieldType!=FieldType::Angle && fieldType!=FieldType::ObjectHeight)out.push_back("Локальные системы поддерживают углы и высоты объекта; высоты изображения ещё не поддержаны");
+    if((hasCoordinates(*this) || hasAnamorphicSurfaces(*this)) && fieldType!=FieldType::Angle && fieldType!=FieldType::ObjectHeight)out.push_back("Локальные системы поддерживают углы и высоты объекта; высоты изображения ещё не поддержаны");
     for (auto f : fields) {
         if (!validField(*this, f)) out.push_back("Некорректное поле зрения / тип поля / расстояние объекта");
         else if (fieldType != FieldType::Angle) {
@@ -73,17 +71,31 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
             w.weight <= 0)
             out.push_back("Некорректная длина волны");
     double fieldWeight = 0, waveWeight = 0;
+    std::vector<double> spectral;
     for (const auto& f : fields) fieldWeight += f.weight;
-    for (const auto& w : wavelengths) waveWeight += w.weight;
+    for (const auto& w : wavelengths) { waveWeight += w.weight; spectral.push_back(w.um); }
     if (!std::isfinite(fieldWeight) || !std::isfinite(waveWeight))
         out.push_back("Сумма весов полей или волн переполняется");
+    bool reflected = false;
     for (size_t i = 0; i < surfaces.size(); ++i) {
         auto& s = surfaces[i];
+        if (!s.coating.empty()) {
+            try {
+                if (s.coordinateOnly || s.idealFocalLength != 0 ||
+                    (s.kind == SurfaceKind::Stop && !s.coating.layers.empty()) ||
+                    (s.kind == SurfaceKind::Mirror && s.coating.polarizer))
+                    throw std::invalid_argument("Покрытие или поляризатор несовместимы с типом поверхности");
+                validateCoating(s.coating, catalog, spectral);
+            } catch (const std::exception& e) { out.push_back(s.name + ": " + e.what()); }
+        }
+        if (s.kind == SurfaceKind::Mirror) reflected = !reflected;
         if (int(s.kind) < 0 || int(s.kind) > int(SurfaceKind::Stop)) out.push_back("Неизвестный тип поверхности");
-        if (!std::isfinite(s.radius) || !std::isfinite(s.thickness) || s.thickness < 0 ||
+        if (!std::isfinite(s.radius) || !std::isfinite(s.thickness) || (s.thickness < 0 && !reflected && !signedMirrorSpacing) ||
             !std::isfinite(s.semiDiameter) || s.semiDiameter <= 0 || !std::isfinite(s.conic) ||
             !finite(s.tilt) || !finite(s.decenter) || !std::isfinite(s.transmission) ||
-            s.transmission < 0 || s.transmission > 1 || !std::isfinite(s.reflectivity) ||
+            s.transmission < 0 || s.transmission > 1 || !std::isfinite(s.reflectivity) || !std::isfinite(s.clearRadius) || s.clearRadius < 0 ||
+            !std::isfinite(s.idealFocalLength) || !std::isfinite(s.obscurationInner) ||
+            !std::isfinite(s.obscurationOuter) || s.obscurationInner < 0 || s.obscurationOuter < s.obscurationInner || (s.coordinateOnly && (i == stop || s.kind != SurfaceKind::Stop)) ||
             s.reflectivity < 0 || s.reflectivity > 1)
             out.push_back("Некорректная геометрия поверхности " + std::to_string(i + 1));
         if(int(s.profile)<0 || int(s.profile)>4 || !std::isfinite(s.rotationRadius) ||
@@ -97,7 +109,7 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
         }
         const auto& mask=s.aperture;
         if(int(mask.shape)<0 || int(mask.shape)>2 || !std::isfinite(mask.halfX) || !std::isfinite(mask.halfY) ||
-           mask.halfX<=0 || mask.halfY<=0 || !std::isfinite(mask.obscuration) || mask.obscuration<0 || mask.obscuration>=s.semiDiameter)
+           mask.halfX<=0 || mask.halfY<=0 || !std::isfinite(mask.obscuration) || mask.obscuration<0 || (s.clipSemiDiameter && mask.obscuration>=s.semiDiameter) || (s.clearRadius>0 && mask.obscuration>=s.clearRadius))
             out.push_back("Некорректная апертура или экранирование");
         if(s.profile==SurfaceProfile::Standard && s.radius!=0 && 1+s.conic>0 &&
            (mask.shape!=ApertureShape::Circle || mask.obscuration>0)) {
@@ -107,7 +119,7 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
         }
         if(mask.shape!=ApertureShape::Circle) {
             const double extent=mask.shape==ApertureShape::Rectangle?std::hypot(mask.halfX,mask.halfY):std::max(mask.halfX,mask.halfY);
-            if(extent>s.semiDiameter+1e-12 || mask.obscuration>=std::min(mask.halfX,mask.halfY))out.push_back("Маска должна помещаться в механический круг и иметь открытый просвет");
+            if((s.clipSemiDiameter && extent>s.semiDiameter+1e-12) || mask.obscuration>=std::min(mask.halfX,mask.halfY))out.push_back("Маска должна помещаться в механический круг и иметь открытый просвет");
         }
         for (double a : s.asphere)
             if (!std::isfinite(a))
@@ -115,8 +127,12 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
         for (double a : s.oddAsphere)
             if (!std::isfinite(a)) out.push_back("Некорректная нечётная асферика");
         try {
-            for (auto w : wavelengths)
-                catalog.get(s.material).index(w.um);
+            const auto& material = catalog.get(s.material);
+            for (auto w : wavelengths) {
+                material.index(w.um);
+                if (s.kind == SurfaceKind::Refract && s.idealFocalLength == 0)
+                    material.absorptionPerMm(w.um);
+            }
         } catch (const std::exception& e) {
             out.push_back(e.what());
         }
@@ -124,9 +140,10 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
     try {sequentialFrames(*this);}catch(const std::exception& e){out.push_back(e.what());}
     const auto clear = clearSemiDiameters(*this);
     for (size_t i = 0; i < surfaces.size(); ++i)
-        if (!(clear[i] > 1e-9) || !std::isfinite(clear[i]) ||
-            !std::isfinite(sag(surfaces[i], clear[i], 0)))
-            out.push_back("Нет действительной центральной апертуры поверхности " + std::to_string(i + 1));
+        if (surfaces[i].clipSemiDiameter && (!(clear[i] > 1e-9) || !std::isfinite(clear[i]) ||
+            !std::isfinite(sag(surfaces[i], clear[i], 0))))
+            out.push_back("Нулевой просвет на поверхности " + std::to_string(i + 1) +
+                          ": проверьте пересечение соседних поверхностей и область профиля");
     return out;
 }
 double sag(const Surface& s, double x, double y) {
@@ -260,54 +277,113 @@ RayTrace PreparedTrace::trace(Ray ray, bool toImage, size_t through, bool apertu
     RayTrace out;
     out.points.push_back(ray.origin);
     out.power = ray.power;
-    double n = 1;
+    double n = 1, absorption = 0;
+    const auto attenuate = [&](double distance) {
+        if (absorption <= 0 || distance <= 0) return;
+        const double before = out.power;
+        out.power *= std::exp(-absorption * distance);
+        out.bulkAbsorbedPower += before - out.power;
+    };
     try {
         if (!finite(ray.origin) || !finite(ray.direction) || !std::isfinite(ray.power) || ray.power < 0 ||
             !std::isfinite(ray.wavelength) || ray.wavelength < .2 || ray.wavelength > 5 || sys.surfaces.empty())
             throw std::invalid_argument("Invalid ray");
         ray.direction = ray.direction.unit();
+        if (!ray.polarization && trackPolarization)
+            ray.polarization = Polarization{transverseAxis(ray.direction, {1, 0, 0}), sys.inputStokes.value_or(Vec3{})};
+        if (ray.polarization && (!validStokes(ray.polarization->stokes) || !finite(ray.polarization->axis)))
+            throw std::invalid_argument("Некорректное состояние поляризации луча");
         for (size_t i = 0; i < sys.surfaces.size() && i <= through; ++i) {
             auto& s = sys.surfaces[i];
+            if (s.coordinateOnly) continue;
             const auto& p=frames.surfaces.at(i);
             const bool advanced=s.profile!=SurfaceProfile::Standard || s.aperture.shape!=ApertureShape::Circle || s.aperture.obscuration>0;
             // A blocked first geometric contact cannot tunnel through an opaque
             // mask and reappear at a later open root of the same surface.
-            auto hit = intersectFramedSurface(s, p, ray, advanced?false:aperture);
+            const bool simpleNative = !advanced && s.clipSemiDiameter && aperture &&
+                sys.rayAiming == RayAiming::Legacy;
+            auto hit = intersectFramedSurface(s, p, ray, simpleNative);
+            double segmentSign = 1;
+            if (!hit && i > 0 && sys.rayAiming != RayAiming::Legacy &&
+                (sys.signedMirrorSpacing || sys.surfaces[i-1].thickness == 0)) {
+                // A signed sequential prescription may put the next interface
+                // behind the last one. Keep the ray direction and use signed OPL.
+                auto reverse = ray;
+                reverse.direction = -ray.direction;
+                hit = intersectFramedSurface(s, p, reverse, false);
+                segmentSign = -1;
+            }
             if (!hit) {
                 out.failedSurface = i;
                 out.status =
                     intersectFramedSurface(s, p, ray, false) ? TraceStatus::Vignetted : TraceStatus::Miss;
                 return out;
             }
-            out.opl += n * hit->distance;
+            out.opl += segmentSign * n * hit->distance;
+            attenuate(hit->distance);
             if (aperture) {
-                const auto local = p.local(hit->point);
-                if (!insideSurfaceAperture(s,local.x,local.y) || std::hypot(local.x, local.y) > clear[i] + 1e-9) {
+                const auto point = p.local(hit->point);
+                if (!insideSurfaceAperture(s,point.x,point.y) ||
+                    (s.clipSemiDiameter && std::hypot(point.x, point.y) > clear[i] + 1e-9)) {
                     out.status = TraceStatus::Vignetted; out.failedSurface = i; return out;
                 }
             }
             out.points.push_back(hit->point);
+            out.surfaceIndices.push_back(i);
+            if (s.coating.polarizer) {
+                const auto result = applyPolarizer(*s.coating.polarizer, ray.polarization,
+                                                   ray.direction, p.basis[0], p.basis[1]);
+                out.power *= result.fraction;
+                ray.polarization = result.state;
+            }
+            const bool polarized = ray.polarization || !s.coating.layers.empty();
+            auto apply = [&](JonesDiagonal amplitudes) {
+                const Vec3 axis = incidenceAxis(ray.direction, hit->normal,
+                    ray.polarization ? ray.polarization->axis : p.basis[0]);
+                const auto result = applyJones(ray.polarization, ray.direction, axis, amplitudes);
+                out.power *= result.fraction;
+                ray.polarization = result.state;
+            };
+            auto film = [&](double nn) {
+                return coatingResponse(s.coating, cat, n, nn,
+                    std::abs(ray.direction.dot(hit->normal)), ray.wavelength);
+            };
             Vec3 next;
-            if (s.kind == SurfaceKind::Mirror) {
+            if (s.idealFocalLength != 0) {
+                const auto d = p.inverseRotate(ray.direction);
+                const auto h = p.local(hit->point);
+                next = p.rotate({d.x - std::abs(d.z) * h.x / s.idealFocalLength,
+                                 d.y - std::abs(d.z) * h.y / s.idealFocalLength, d.z}).unit();
+                if (ray.polarization) ray.polarization->axis = transverseAxis(next, ray.polarization->axis);
+            } else if (s.kind == SurfaceKind::Mirror) {
                 next = reflect(ray.direction, hit->normal);
+                if (polarized) apply(s.coating.layers.empty() ? JonesDiagonal{-1, 1}
+                            : film(cat.get(s.material).index(ray.wavelength)).reflected);
                 out.power *= s.reflectivity;
             } else if (s.kind == SurfaceKind::Stop)
                 next = ray.direction;
             else {
-                double nn = cat.get(s.material).index(ray.wavelength);
+                const auto& medium = cat.get(s.material);
+                const double nn = medium.index(ray.wavelength);
                 if (!refract(ray.direction, hit->normal, n, nn, next)) {
+                    if (polarized) out.power = 0;
                     out.status = TraceStatus::TotalInternalReflection;
                     out.failedSurface = i;
                     return out;
                 }
-                out.power *= (1 - fresnel(ray.direction, hit->normal, n, nn)) * s.transmission;
+                if (polarized) {
+                    apply(film(nn).transmitted);
+                    out.power *= s.transmission;
+                } else out.power *= (1 - fresnel(ray.direction, hit->normal, n, nn)) * s.transmission;
                 n = nn;
+                absorption = medium.absorptionPerMm(ray.wavelength);
             }
             ray.origin = hit->point;
             ray.direction = next;
         }
         out.exitPoint = ray.origin;
         out.exitDirection = ray.direction;
+        out.exitPolarization = ray.polarization;
         out.index = n;
         if (toImage) {
             const auto origin=frames.image.local(ray.origin),direction=frames.image.inverseRotate(ray.direction);
@@ -321,6 +397,7 @@ RayTrace PreparedTrace::trace(Ray ray, bool toImage, size_t through, bool apertu
                 return out;
             }
             out.image = ray.origin + ray.direction * t;
+            attenuate(t);
             out.imageLocal=frames.image.local(out.image);
             out.points.push_back(out.image);
         }
@@ -335,6 +412,83 @@ Ray pupilRay(const SequentialSystem& s, const Catalog& c, Field f, double w, dou
     return PreparedTrace(s,c,false).aim(angularField(s,c,f), w, px, py);
 }
 
+PreparedTrace::PreparedTrace(const SequentialSystem& s, const Catalog& c, bool apertures)
+    : system(s), catalog(c), frames(sequentialFrames(s)),
+      clear(apertures || hasCoordinates(s) ? clearSemiDiameters(s) : std::vector<double>{}),
+      local(hasCoordinates(s)), physicalStop(usesPhysicalStop(s)),
+      trackPolarization(s.inputStokes || std::any_of(s.surfaces.begin(), s.surfaces.end(),
+          [](const auto& surface) { return !surface.coating.empty(); })) {
+    if (s.rayAiming == RayAiming::Legacy || s.stop >= s.surfaces.size() ||
+        s.primary >= s.wavelengths.size()) return;
+    const auto& first = frames.surfaces.front();
+    const double margin = s.surfaces.front().semiDiameter *
+        (std::abs(first.basis[0].z) + std::abs(first.basis[1].z));
+    launchZ = s.objectDistance > 0 ? -s.objectDistance
+        : std::min(-std::max(30., s.pupilDiameter * 2), first.position.z - margin - 1);
+    const double wavelength = s.wavelengths[s.primary].um;
+    const auto& stopFrame = frames.surfaces[s.stop];
+    const auto atStop = [&](Ray ray) -> std::optional<Vec3> {
+        const auto hit = trace(ray, false, s.stop, false);
+        if (hit.status != TraceStatus::Complete) return {};
+        return stopFrame.local(hit.exitPoint);
+    };
+    constexpr double h = 1e-5;
+    for (const auto axis : {Vec3{1,0,0}, Vec3{0,1,0}}) {
+        const auto transfer = [&](double height, double slope) {
+            return atStop({Vec3{0,0,launchZ} + axis * (height + launchZ * slope),
+                           Vec3{0,0,1} + axis * slope, wavelength});
+        };
+        const auto nearPlus = transfer(h, 0), nearMinus = transfer(-h, 0);
+        const auto farPlus = transfer(0, h), farMinus = transfer(0, -h);
+        double location = 0;
+        double magnification = 1;
+        if (nearPlus && nearMinus && farPlus && farMinus) {
+            const auto A = (*nearPlus - *nearMinus) / (2 * h);
+            const auto B = (*farPlus - *farMinus) / (2 * h);
+            if (A.norm2() > 1e-18) {
+                location = A.dot(B) / A.norm2();
+                const auto M = A + (s.objectDistance > 0 ? B / s.objectDistance : Vec3{});
+                if (M.norm2() > 1e-18) magnification = M.norm();
+            }
+        }
+        const double radius = s.pupilDiameter * magnification / 2;
+        if (axis.x != 0) {
+            entrancePlane.x = location;
+            paraxialStopRadius.x = radius;
+        } else {
+            entrancePlane.y = location;
+            paraxialStopRadius.y = radius;
+        }
+    }
+    realStopRadius = paraxialStopRadius;
+    if (s.rayAiming == RayAiming::Real) {
+        const auto x1 = atStop(launch({}, wavelength, 1, 0));
+        const auto x0 = atStop(launch({}, wavelength, -1, 0));
+        const auto y1 = atStop(launch({}, wavelength, 0, 1));
+        const auto y0 = atStop(launch({}, wavelength, 0, -1));
+        if (x1 && x0 && (*x1 - *x0).norm() > 1e-9) realStopRadius.x = (*x1 - *x0).norm() / 2;
+        if (y1 && y0 && (*y1 - *y0).norm() > 1e-9) realStopRadius.y = (*y1 - *y0).norm() / 2;
+    }
+}
+
+Ray PreparedTrace::launch(Field f, double wavelength, double px, double py) const {
+    const double sx = tan(f.x * deg), sy = tan(f.y * deg);
+    const double radius = system.pupilDiameter / 2;
+    const double distance = system.objectDistance;
+    if (distance > 0) {
+        const Vec3 object = Pose{{0,0,-distance}, system.objectTilt}.world({-distance*sx,-distance*sy,0});
+        const double lx = entrancePlane.x - object.z;
+        const double ly = entrancePlane.y - object.z;
+        if (std::abs(lx) < 1e-10 || std::abs(ly) < 1e-10)
+            return {{std::numeric_limits<double>::quiet_NaN(),0,0}, {}, wavelength};
+        return {object, Vec3{-object.x / lx + px * radius / -object.z,
+                             -object.y / ly + py * radius / -object.z, 1}.unit(), wavelength};
+    }
+    return {{px * radius + (launchZ - entrancePlane.x) * sx,
+             py * radius + (launchZ - entrancePlane.y) * sy, launchZ},
+            Vec3{sx, sy, 1}.unit(), wavelength};
+}
+
 Ray PreparedTrace::aim(Field f, double w, double px, double py) const {
     const auto& s = system;
     const auto& c = catalog;
@@ -343,6 +497,16 @@ Ray PreparedTrace::aim(Field f, double w, double px, double py) const {
     const auto pupil = vignettedPupil(f, px, py);
     px = pupil.x;
     py = pupil.y;
+    const auto weight = [&](Ray ray) {
+        if (s.pupilApodization == 1)
+            ray.power *= std::exp(-2*s.apodizationFactor*(px*px+py*py));
+        else if (s.pupilApodization == 2 && s.objectDistance > 0)
+            ray.power *= std::pow(std::abs(ray.direction.z), 3);
+        return ray;
+    };
+    if (s.rayAiming == RayAiming::Off) return weight(launch(f, w, px, py));
+    const bool importedAiming = s.rayAiming != RayAiming::Legacy;
+
     double start = s.objectDistance > 0 ? -s.objectDistance : -std::max(30.0, s.pupilDiameter * 2);
     Vec3 direction = Vec3{tan(f.x * deg), tan(f.y * deg), 1}.unit();
     double A = 1, B = 0, C = 0, D = 1, n = 1;
@@ -368,8 +532,12 @@ Ray PreparedTrace::aim(Field f, double w, double px, double py) const {
     if (magnification < 1e-10)
         throw std::invalid_argument("Stop is at a pupil singularity");
     double physicalRadius = s.pupilDiameter / 2 * magnification;
-    double ax = px * physicalRadius, ay = py * physicalRadius;
+    const auto aimingRadius = s.rayAiming == RayAiming::Real ? realStopRadius : paraxialStopRadius;
+    const Vec3 stopTarget = importedAiming ? Vec3{px * aimingRadius.x, py * aimingRadius.y, 0}
+                                           : Vec3{px * physicalRadius, py * physicalRadius, 0};
+    double ax = stopTarget.x, ay = stopTarget.y;
     const bool localCoordinates=local;
+    if (importedAiming) start = launchZ;
     if(localCoordinates && s.objectDistance==0) {
         const auto& frame=frames.surfaces.front();const double r=clear.front();
         const double margin=r*(std::abs(frame.basis[0].z)+std::abs(frame.basis[1].z))+std::abs(sag(s.surfaces.front(),r,0)*frame.basis[2].z);
@@ -380,8 +548,8 @@ Ray PreparedTrace::aim(Field f, double w, double px, double py) const {
         Vec3 target{x, y, stopZ};
         Ray ray;
         if (s.objectDistance > 0) {
-            ray.origin = {-s.objectDistance * tan(f.x * deg), -s.objectDistance * tan(f.y * deg),
-                          start};
+            ray.origin = Pose{{0,0,start}, s.objectTilt}.world(
+                {-s.objectDistance * tan(f.x * deg), -s.objectDistance * tan(f.y * deg), 0});
             ray.direction = (target - ray.origin).unit();
         } else {
             ray.direction = direction;
@@ -391,17 +559,43 @@ Ray PreparedTrace::aim(Field f, double w, double px, double py) const {
         return ray;
     };
     const auto& stopPose=frames.surfaces.at(s.stop);
-    if(localCoordinates){const auto target=stopPose.world({px*physicalRadius,py*physicalRadius,0});ax=target.x;ay=target.y;}
+    if(localCoordinates){const auto target=stopPose.world(stopTarget);ax=target.x;ay=target.y;}
     auto residual = [&](double x, double y) -> std::optional<Vec3> {
         auto t = trace(make(x, y), false, s.stop, false);
         if (t.status != TraceStatus::Complete)
             return {};
-        return stopPose.local(t.exitPoint) - Vec3{px * physicalRadius, py * physicalRadius, 0};
+        return stopPose.local(t.exitPoint) - stopTarget;
     };
+    if (importedAiming) {
+        const Ray initial = launch(f, w, px, py);
+        if (finite(initial.direction) && std::abs(initial.direction.z) > 1e-10) {
+            const Vec3 projection = initial.origin + initial.direction * ((stopZ - initial.origin.z) / initial.direction.z);
+            const auto original = residual(ax, ay);
+            const auto candidate = residual(projection.x, projection.y);
+            if (candidate && (!original || candidate->norm2() < original->norm2())) {
+                ax = projection.x;
+                ay = projection.y;
+            } else if (!original && !candidate) {
+                const double length = std::hypot(initial.direction.x, initial.direction.y);
+                const Vec3 meridian = length > 1e-10
+                    ? Vec3{initial.direction.x / length, initial.direction.y / length, 0} : Vec3{0,1,0};
+                double best = std::numeric_limits<double>::infinity();
+                for (const double shift : {-4., -2., -1., -.5, .5, 1., 2., 4.}) {
+                    const auto seed = projection + meridian * (shift * s.pupilDiameter/2);
+                    const auto error = residual(seed.x, seed.y);
+                    if (error && error->norm2() < best) {
+                        best = error->norm2();
+                        ax = seed.x;
+                        ay = seed.y;
+                    }
+                }
+            }
+        }
+    }
     for (int i = 0; i < 30; ++i) {
         auto e = residual(ax, ay);
         if (!e) break;
-        if (std::hypot(e->x, e->y) < 1e-8) return make(ax,ay);
+        if (std::hypot(e->x, e->y) < 1e-8) return weight(make(ax,ay));
         double h = 1e-4;
         auto ex = residual(ax + h, ay), ey = residual(ax, ay + h);
         if (!ex || !ey)
@@ -425,7 +619,7 @@ Ray PreparedTrace::aim(Field f, double w, double px, double py) const {
     // An invalid ray is counted as lost by analyses, while successful samples remain usable.
     if (!final || std::hypot(final->x, final->y) > 1e-7)
         return {{std::numeric_limits<double>::quiet_NaN(), 0, 0}, {}, w};
-    return make(ax, ay);
+    return weight(make(ax, ay));
 }
 double apertureDiameter(const SequentialSystem& sys, const Catalog& c, ApertureType type, double value) {
     if (!std::isfinite(value) || value <= 0) throw std::invalid_argument("Апертура должна быть положительной");
@@ -450,26 +644,43 @@ double apertureDiameter(const SequentialSystem& sys, const Catalog& c, ApertureT
 }
 Paraxial paraxial(const SequentialSystem& s, const Catalog& cat, double w) {
     if (!s.solves.empty()) return paraxial(resolvedSystem(s, cat), cat, w);
-    if(usesPhysicalStop(s))throw std::invalid_argument("Для локальных/неосесимметричных систем используйте дифференциальный первый порядок");
+    if(hasCoordinates(s) || hasAnamorphicSurfaces(s))throw std::invalid_argument("Для локальных/неосесимметричных систем используйте дифференциальный первый порядок");
     double A = 1, B = 0, C = 0, D = 1, n = 1;
+    int direction = 1;
     for (size_t i = 0; i < s.surfaces.size(); ++i) {
-        auto& surf = s.surfaces[i];
-        if (surf.kind == SurfaceKind::Mirror || surf.tilt.norm2() > 0 || surf.decenter.norm2() > 0)
-            throw std::invalid_argument("Paraxial analysis requires centered refracting surfaces");
-        double next = surf.kind == SurfaceKind::Stop ? n : cat.get(surf.material).index(w),
-               power = surf.radius == 0 ? 0 : (next - n) / surf.radius;
+        const auto& surface = s.surfaces[i];
+        if (surface.tilt.norm2() > 0 || surface.decenter.norm2() > 0)
+            throw std::invalid_argument("Для наклонённых и смещённых поверхностей используйте дифференциальный первый порядок");
+        const double before = n;
+        const int incomingDirection = direction;
+        if (surface.kind == SurfaceKind::Mirror) {
+            direction = -direction;
+            n = -n;
+        } else if (surface.kind == SurfaceKind::Refract) {
+            n = direction * cat.get(surface.material).index(w);
+        }
+        const double power = surface.idealFocalLength != 0 ? std::abs(n) / surface.idealFocalLength
+            : surface.radius == 0 ? 0 : (n - before) / (surface.radius * (autoReflectAxis(s) ? incomingDirection : 1));
         C -= power * A;
         D -= power * B;
-        n = next;
         if (i + 1 < s.surfaces.size()) {
-            double t = surf.thickness / n;
-            A += t * C;
-            B += t * D;
+            const double gap = autoReflectAxis(s) && direction < 0 ? -std::abs(surface.thickness) : surface.thickness;
+            A += (gap / n) * C;
+            B += (gap / n) * D;
         }
     }
     if (std::abs(C) < 1e-14)
-        throw std::invalid_argument("Afocal system: focal length is undefined");
-    return {-n / C, -n * A / C, std::abs(n / C) / s.pupilDiameter, {A, B, C, D}};
+        throw std::invalid_argument("Афокальная система: фокусное расстояние не определено");
+    const double efl = -std::abs(n) / C;
+    double working = 0;
+    if (s.objectDistance > 0) {
+        const PreparedTrace geometry(s, cat, false);
+        const auto marginal = geometry.trace(geometry.aim({}, w, 0, 1), false, SIZE_MAX, false);
+        const double numericalAperture = marginal.index * std::hypot(marginal.exitDirection.x, marginal.exitDirection.y);
+        if (marginal.status == TraceStatus::Complete && numericalAperture > 1e-12)
+            working = 1 / (2 * numericalAperture);
+    }
+    return {efl, -n * A / C, std::abs(efl) / s.pupilDiameter, working, {A, B, C, D}};
 }
 double autofocus(SequentialSystem& s, const Catalog& c) {
     if(hasCoordinates(s))throw std::invalid_argument("Автофокус локальных систем ещё не поддержан; оптимизируйте последний промежуток по RMS");
@@ -520,8 +731,10 @@ double autofocus(SequentialSystem& s, const Catalog& c) {
     if (den < 1e-15)
         throw std::runtime_error("Collimated rays cannot be focused");
     double distance = -num / den;
-    if (distance < 0 || !std::isfinite(distance))
-        throw std::runtime_error("Virtual focus is outside the image model");
+    const bool reflected = std::count_if(s.surfaces.begin(), s.surfaces.end(),
+        [](const Surface& surface) { return surface.kind == SurfaceKind::Mirror; }) % 2 != 0;
+    if ((reflected ? distance > 0 : distance < 0) || !std::isfinite(distance))
+        throw std::runtime_error("Виртуальный фокус вне расчётного пространства изображения");
     s.surfaces.back().thickness = distance;
     s.defocus = 0;
     return base + distance;

@@ -329,6 +329,13 @@ QString officeStyle() {
     return QStringLiteral(R"(
 QMainWindow { background: #f7fafd; color: #243e58; }
 QWidget { font-family: Arial; font-size: 13px; color: #20364d; }
+QDialog, QMessageBox, QMenu, QMenuBar { background: #f7fafd; color: #20364d; }
+QDialog QLabel, QMessageBox QLabel { color: #20364d; background: transparent; }
+QDialog QListWidget, QDialog QTreeView, QDialog QTableView { background: #ffffff; color: #20364d; }
+QDialog QPushButton, QMessageBox QPushButton { background: #ffffff; color: #20364d; border: 1px solid #9cb5cb; padding: 4px 12px; }
+QDialog QPushButton:hover, QMessageBox QPushButton:hover { background: #dcebf7; }
+QDialog QPushButton:disabled { color: #8194a5; }
+QDockWidget { background: #f7fafd; }
 QWidget#officeTitle { background: #245f99; }
 QLabel#documentTitle { color: white; font-weight: bold; font-size: 13px; }
 QToolButton#windowButton { color: white; background: transparent; border: 0; padding: 0; }

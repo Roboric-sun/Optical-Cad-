@@ -1,4 +1,5 @@
 """Integration through a real batch subprocess and the shipped Python client."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -110,3 +111,162 @@ with tempfile.TemporaryDirectory() as location:
     free.save(location/"free.optcad")
     assert Project.load(location/"free.optcad",executable=binary).data==free.data
 print("Configuration, tolerance and XY freeform Python integration passed")
+
+with tempfile.TemporaryDirectory() as location:
+    path = Path(location) / "coated.optcad"
+    model = Project.load(root / "examples/singlet.optcad", executable=binary)
+    reference = model.analyze(pupil_grid=9)["efl_mm"]
+    thermal = model.thermal_focus([20, 40], air_gap_ppm_k=23)["samples"]
+    assert len(thermal) == 2 * len(model.system["wavelengths"])
+    d_line = model.system["primary"]
+    assert abs(thermal[d_line]["efl_mm"] - reference) < 1e-10
+    assert abs(thermal[d_line]["efl_mm"] - thermal[len(thermal)//2 + d_line]["efl_mm"]) > 1e-4
+    model.data["version"] = 15
+    model.system["surfaces"][0]["coating"] = {
+        "layers": [{"material": "FUSED_SILICA", "thicknessNm": 96.5, "extinction": .04}],
+        "polarizer": {"angleDegrees": 0, "leakage": 0.01},
+    }
+    model.system["inputStokes"] = [0.6, 0, 0]
+    model.data["nonsequential"]["objects"][0]["coating"] = {
+        "layers": [{"material": "FUSED_SILICA", "thicknessNm": 112, "extinction": .015}],
+    }
+    model.data["nonsequential"]["sources"][0]["inputStokes"] = [0, 0.5, 0]
+    model.save(path)
+    loaded = Project.load(path, executable=binary)
+    assert loaded.data == model.data
+    response = loaded.film_response(0, wavelength_um=.55, incident_index=1, exit_index=1.5,
+                                    angle_degrees=45)
+    for state in response.values():
+        assert abs(state["r"] + state["t"] + state["a"] - 1) < 1e-12 and state["a"] > 0
+    ray = loaded._request("trace_rays", pupils=[[0, 0]], field=0)["rays"][0]
+    assert ray["complete"] and 0 < ray["power"] < 1 and ray["exit_polarization"]["stokes"][0] > .99
+    scene = loaded.trace_scene()
+    assert abs(scene["launched_w"] - sum(scene[k] for k in
+               ("detected_w", "absorbed_w", "escaped_w", "truncated_w"))) < 1e-9
+    loaded.export_geopter(path.with_suffix(".json"))
+    assert Project.import_geopter(path.with_suffix(".json"), executable=binary).data == loaded.data
+    try:
+        loaded.diffraction(size=32)
+        raise AssertionError("Scalar PSF accepted a complex multilayer")
+    except OpticalCADError:
+        pass
+    loaded.data["version"] = 14
+    try:
+        loaded.validate()
+        raise AssertionError("A version-14 coating should fail")
+    except OpticalCADError:
+        pass
+print("Coatings, polarization, versioned projects, and thermal focus Python integration passed")
+
+with tempfile.TemporaryDirectory() as location:
+    path = Path(location) / "athermal.optcad"
+    model = Project.load(root / "examples/singlet.optcad", executable=binary)
+    original = json.dumps(model.data, sort_keys=True)
+    preview = model.thermal_study()
+    assert len(preview["samples"]) == 9 and json.dumps(model.data, sort_keys=True) == original
+    try:
+        model.set_thermal_study([("Outside glass range", 77, 101, 1)])
+        raise AssertionError("An invalid thermal study should fail")
+    except OpticalCADError:
+        pass
+    assert json.dumps(model.data, sort_keys=True) == original
+    model.set_thermal_study([("Холод", -20, 105, 2), ("Нагрев", 55, 90, 1)], air_gap_ppm_k=23,
+                            minimum_motion_um_per_k=-4, maximum_motion_um_per_k=4)
+    prescription = json.dumps(model.system, sort_keys=True)
+    fitted = model.fit_thermal_compensation()
+    assert len(fitted["samples"]) == 6 and fitted["after_rms_um"] < fitted["before_rms_um"]
+    assert fitted["after_motion_um_per_k"] == model.data["thermalStudy"]["sensorMotionUmPerK"]
+    assert json.dumps(model.system, sort_keys=True) == prescription
+    model.save(path)
+    loaded = Project.load(path, executable=binary)
+    assert loaded.data == model.data
+    assert loaded.thermal_study()["before_rms_um"] == fitted["after_rms_um"]
+    loaded.export_geopter(path.with_suffix(".json"))
+    assert Project.import_geopter(path.with_suffix(".json"), executable=binary).data == model.data
+    altered = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
+    altered["Assembly"]["1"]["Thickness"] += .01
+    path.with_suffix(".json").write_text(json.dumps(altered), encoding="utf-8")
+    try:
+        Project.import_geopter(path.with_suffix(".json"), executable=binary)
+        raise AssertionError("Geopter prescription inconsistent with the extension should fail")
+    except OpticalCADError:
+        pass
+    loaded.data["version"] = 15
+    try:
+        loaded.validate()
+        raise AssertionError("A version-15 project should reject thermal configurations")
+    except OpticalCADError:
+        pass
+print("Saved thermal configurations, bounded compensation and project round-trip passed")
+
+with tempfile.TemporaryDirectory() as location:
+    layout = Path(location)
+    path = layout / "Каталог производителя.agf"
+    catalog = ("CC Catalog verification fixture\n"
+               "NM TEST_VOLUME 1 0 1.5 60\nCD 2.25 0 0 0 0 0\nLD .4 .85\n"
+               "TD 1e-6 0 0 0 0 .14 25\nED 10 0 2.5 0 0\nIT .4 .8 10\nIT .75 .8 10\n")
+    path.write_bytes(catalog.encode("utf-16"))
+    p = Project.load(root / "examples/singlet.optcad", executable=binary)
+    p.set_thermal_study([("Reference", 20, 101.325, 1), ("Warm", 45, 101.325, 1)])
+    p.import_agf(path)
+    rows = {m["name"]: m for m in p.data["materials"]}
+    assert p.data["version"] == 17 and p.data["thermalStudy"]["states"][1]["temperatureC"] == 45
+    metadata = rows["TEST_VOLUME"]["catalogData"]
+    assert metadata["source"] == path.name and metadata["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    measured = p.material_transmission("TEST_VOLUME", .55, 20)
+    assert measured["has_table"] and abs(measured["transmission"] - .64) < 1e-13
+    try:
+        p.material_transmission("TEST_VOLUME", .8, 10)
+        raise AssertionError("IT must reject a wavelength outside its own range")
+    except OpticalCADError as e:
+        assert "TEST_VOLUME" in str(e)
+    p.system["surfaces"][0]["material"] = "TEST_VOLUME"
+    p.scene["objects"][0]["material"] = "TEST_VOLUME"
+    fitted = p.fit_thermal_compensation()
+    assert fitted["after_rms_um"] < fitted["before_rms_um"]
+    trace = p._request("trace_rays", field=0, pupils=[[0, 0]])["rays"][0]
+    assert trace["complete"] and trace["bulk_absorbed_power"] > 0
+    scene = p.trace_scene()
+    assert 0 < scene["bulk_absorbed_w"] <= scene["absorbed_w"]
+    assert abs(scene["launched_w"] - sum(scene[k] for k in
+               ("detected_w", "absorbed_w", "escaped_w", "truncated_w"))) < 1e-9
+    p.save(layout / "glass.optcad")
+    assert Project.load(layout / "glass.optcad", executable=binary).data == p.data
+    before = json.dumps(p.data, sort_keys=True)
+    path.write_text(catalog.replace("IT .75 .8 10", "IT .3 .8 10"), encoding="utf8")
+    try:
+        p.import_agf(path)
+        raise AssertionError("Rejected import should leave the project unchanged")
+    except OpticalCADError:
+        pass
+    assert json.dumps(p.data, sort_keys=True) == before
+print("Manufacturer AGF, bulk transmission, thermal fitting and format 17 round-trip passed")
+
+with tempfile.TemporaryDirectory() as location:
+    p = Project.load(root / "examples/singlet.optcad", executable=binary)
+    variables = [
+        {"parameter": "radius", "surface": 0, "lower": 40, "upper": 60, "step": 1},
+        {"parameter": "thickness", "surface": 0, "lower": 4, "upper": 7, "step": .1},
+    ]
+    baseline = json.dumps(p.data, sort_keys=True)
+    preview = p.optimize_thermal_geometry(variables=variables, efl_tolerance_mm=.5, apply=False)
+    assert json.dumps(p.data, sort_keys=True) == baseline
+    assert len(preview["samples"]) == 9 and preview["after"]["rms_focus_um"] < preview["before"]["rms_focus_um"]
+    target = preview["before"]["nominal_efl_mm"]
+    assert all(abs(efl - target) <= .5 for efl in preview["after"]["primary_efl_by_state_mm"])
+    applied = p.optimize_thermal_geometry(variables=variables, efl_tolerance_mm=.5)
+    assert applied["after"] == preview["after"]
+    assert p.system["surfaces"][0]["radius"] == applied["variables"][0]["after_mm"] != 50
+    assert p.system["surfaces"][0]["thickness"] == applied["variables"][1]["after_mm"] != 5
+    assert p.data["thermalStudy"]["sensorMotionUmPerK"] == applied["after"]["sensor_motion_um_per_k"]
+    assert p.data["version"] == 16
+    p.save(Path(location) / "optimized.optcad")
+    assert Project.load(Path(location) / "optimized.optcad", executable=binary).data == p.data
+    previous = json.dumps(p.data, sort_keys=True)
+    try:
+        p.optimize_thermal_geometry(variables=variables, efl_tolerance_mm=1e-12)
+        raise AssertionError("Baseline outside tolerance should fail")
+    except OpticalCADError:
+        pass
+    assert json.dumps(p.data, sort_keys=True) == previous
+print("Shared thermal geometry, EFL bounds, preview and native persistence passed")

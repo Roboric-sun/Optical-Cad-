@@ -37,7 +37,9 @@ Project importGeopter(const QByteArray& bytes, const Catalog& catalog) {
         if (extension["version"] != 1 || !extension["project"].isObject())
             throw std::invalid_argument("Geopter: invalid Optical CAD extension");
         auto native = deserializeProject(QJsonDocument(extension["project"].toObject()).toJson());
-        if (QJsonDocument::fromJson(exportGeopter(native, false)).object() != root)
+        auto projected = QJsonDocument::fromJson(exportGeopter(native)).object();
+        projected.remove("OpticalCADExtension");
+        if (projected != root)
             throw std::invalid_argument("Geopter: standard geometry differs from native extension; remove the stale extension to import edited geometry");
         return native;
     }
@@ -241,6 +243,17 @@ QByteArray exportGeopter(const Project& project, bool preserveNative) {
     if (!errors.empty()) throw std::invalid_argument(errors.front());
     if(!project.configurations.empty()||project.tolerance||std::any_of(project.catalog.materials.begin(),project.catalog.materials.end(),[](const auto& m){return m.indexOffset!=0;}))throw std::invalid_argument("Export a standalone nominal state without tolerance metadata to Geopter");
     if(hasCoordinates(s)||usesAdvancedSurfaces(s))throw std::invalid_argument("Geopter export does not support coordinate breaks");
+    if (!preserveNative && (s.rayAiming != RayAiming::Legacy || s.pupilApodization != 0 ||
+        std::any_of(s.surfaces.begin(), s.surfaces.end(), [](const Surface& surface) {
+            return !surface.clipSemiDiameter || surface.clearRadius != 0 || surface.obscurationOuter != 0 ||
+                   surface.idealFocalLength != 0 || surface.coordinateOnly;
+        })))
+        throw std::invalid_argument("Экспорт без расширения Optical CAD потеряет параметры трассировки");
+    if (!preserveNative && (s.inputStokes || std::any_of(s.surfaces.begin(), s.surfaces.end(),
+            [](const auto& surface) { return !surface.coating.empty(); })))
+        throw std::invalid_argument("Geopter export without extension loses coatings and polarization");
+    if (!preserveNative && project.thermalStudy)
+        throw std::invalid_argument("Экспорт без расширения Optical CAD потеряет температурные конфигурации");
     if (s.fieldType == FieldType::RealImageHeight)
         throw std::invalid_argument("Geopter does not define real image-height fields");
     if(s.objectDistance>=1e7) throw std::invalid_argument("Geopter export: finite object distance conflicts with infinity convention");
@@ -263,6 +276,8 @@ QByteArray exportGeopter(const Project& project, bool preserveNative) {
         if (a.kind == SurfaceKind::Mirror || a.tilt.norm2() || a.decenter.norm2() || a.transmission != 1 || a.reflectivity != 1)
             throw std::invalid_argument("Geopter export: mirror, pose or coating is not representable");
         const auto& glass = project.catalog.get(a.material);
+        if (!preserveNative && a.kind == SurfaceKind::Refract && !glass.data.transmission.empty())
+            throw std::invalid_argument("Экспорт без расширения Optical CAD потеряет объёмное поглощение");
         QString material = QString::fromStdString(a.material);
         if (a.kind == SurfaceKind::Stop && i > 0) material = assembly[QString::number(i)].toObject()["Material"].toString();
         else if (a.kind == SurfaceKind::Stop) material = "AIR";

@@ -89,7 +89,11 @@ std::vector<std::string> Scene::validate(const Catalog& cat) const {
     if (rayCount < 1 || rayCount > 5000000 || maxSegments < 1 || maxSegments > 500 ||
         displayRays > 1000)
         out.push_back("Некорректные пределы трассировки");
+    std::vector<double> wavelengths;
     for (auto& s : sources) {
+        wavelengths.push_back(s.wavelength);
+        if (s.inputStokes && !validStokes(*s.inputStokes))
+            out.push_back("Некорректный вектор Стокса: " + s.name);
         if (int(s.shape) < 0 || int(s.shape) > int(SourceShape::Ellipse) ||
             int(s.distribution) < 0 || int(s.distribution) > int(Distribution::Isotropic))
             out.push_back("Неизвестный тип источника или распределения");
@@ -102,6 +106,14 @@ std::vector<std::string> Scene::validate(const Catalog& cat) const {
     }
     bool detector = false;
     for (auto& o : objects) {
+        if (!o.coating.empty()) {
+            try {
+                if (o.kind == ObjectKind::Detector || o.interaction == Interaction::Absorb ||
+                    o.interaction == Interaction::Diffuse || o.coating.polarizer)
+                    throw std::invalid_argument("Покрытие или поляризатор несовместимы с типом объекта");
+                validateCoating(o.coating, cat, wavelengths);
+            } catch (const std::exception& e) { out.push_back(o.name + ": " + e.what()); }
+        }
         if (int(o.kind) < 0 || int(o.kind) > int(ObjectKind::Prism) ||
             int(o.interaction) < 0 || int(o.interaction) > int(Interaction::Diffuse))
             out.push_back("Неизвестный тип тела или взаимодействия");
@@ -132,8 +144,13 @@ std::vector<std::string> Scene::validate(const Catalog& cat) const {
                 out.push_back("Края линзы пересекаются: " + o.name);
         }
         try {
-            for (auto& s : sources)
-                cat.get(o.material).index(s.wavelength);
+            const auto& material = cat.get(o.material);
+            for (auto& s : sources) {
+                material.index(s.wavelength);
+                if (o.interaction == Interaction::Dielectric &&
+                    o.kind != ObjectKind::Mirror && o.kind != ObjectKind::Detector)
+                    material.absorptionPerMm(s.wavelength);
+            }
         } catch (const std::exception& e) {
             out.push_back(e.what());
         }
@@ -275,6 +292,8 @@ SceneTrace traceScene(const Scene& scene, const Catalog& catalog,
         throw std::invalid_argument(errors.front());
     auto start = std::chrono::steady_clock::now();
     SceneTrace out;
+    const bool coated = std::any_of(scene.objects.begin(), scene.objects.end(),
+        [](const SceneObject& object) { return !object.coating.layers.empty(); });
     for (size_t i = 0; i < scene.objects.size(); ++i)
         if (scene.objects[i].kind == ObjectKind::Detector) {
             auto& d = scene.objects[i];
@@ -313,15 +332,22 @@ SceneTrace traceScene(const Scene& scene, const Catalog& catalog,
                 cost = 1 - u() * (1 - cos(source.coneAngle * deg));
             double sint = sqrt(1 - cost * cost);
             ray.direction = source.pose.rotate({sint * cos(phi), sint * sin(phi), cost});
+            if (source.inputStokes || coated)
+                ray.polarization = Polarization{transverseAxis(ray.direction, source.pose.rotate({1, 0, 0})),
+                                                source.inputStokes.value_or(Vec3{})};
             ray.wavelength = source.wavelength;
             ray.power = source.power / scene.rayCount;
             ++out.launched;
             ++done;
             out.launchedPower += ray.power;
-            double currentIndex = 1;
+            double currentIndex = 1, absorption = 0;
             for (auto& object : scene.objects)
-                if (object.interaction == Interaction::Dielectric && contains(object, ray.origin))
-                    currentIndex = catalog.get(object.material).index(ray.wavelength);
+                if (object.interaction == Interaction::Dielectric && contains(object, ray.origin)) {
+                    const auto& medium = catalog.get(object.material);
+                    currentIndex = medium.index(ray.wavelength);
+                    absorption = medium.absorptionPerMm(ray.wavelength);
+                }
+            Vec3 segmentStart = ray.origin;
             bool display = i < displayQuota;
             std::vector<Vec3> path{ray.origin};
             std::vector<unsigned char> pathKinds;
@@ -353,6 +379,18 @@ SceneTrace traceScene(const Scene& scene, const Catalog& catalog,
                     path.push_back(point);
                     pathKinds.push_back(kind);
                 }
+                if (absorption > 0) {
+                    const double distance = (point - segmentStart).norm();
+                    const double before = ray.power;
+                    if (distance > 0) ray.power *= std::exp(-absorption * distance);
+                    out.bulkAbsorbedPower += before - ray.power;
+                    out.absorbedPower += before - ray.power;
+                    if (ray.power == 0) {
+                        ++out.absorbed;
+                        ended = true;
+                        break;
+                    }
+                }
                 if (object.kind == ObjectKind::Detector) {
                     Vec3 q = object.pose.local(point);
                     int ix = std::clamp(int((q.x / object.size.x + 0.5) * object.nx), 0,
@@ -375,11 +413,29 @@ SceneTrace traceScene(const Scene& scene, const Catalog& catalog,
                     ended = true;
                     break;
                 }
+                const auto& coating = object.coating;
+                const auto localX = [&] { return object.pose.rotate({1, 0, 0}); };
+                auto incidence = [&] {
+                    return incidenceAxis(ray.direction, normal,
+                        ray.polarization ? ray.polarization->axis : localX());
+                };
+                const double cosine = std::abs(ray.direction.dot(normal));
                 if (object.kind == ObjectKind::Mirror ||
                     object.interaction == Interaction::Reflect ||
                     object.interaction == Interaction::Diffuse) {
-                    out.absorbedPower += ray.power * (1 - object.reflectivity);
-                    ray.power *= object.reflectivity;
+                    double reflectedFraction = object.reflectivity;
+                    if (object.interaction != Interaction::Diffuse &&
+                        (ray.polarization || !coating.layers.empty())) {
+                        const auto jones = coating.layers.empty() ? JonesDiagonal{-1, 1} :
+                            coatingResponse(coating, catalog, currentIndex,
+                                catalog.get(object.material).index(ray.wavelength),
+                                cosine, ray.wavelength).reflected;
+                        const auto reflected = applyJones(ray.polarization, ray.direction, incidence(), jones);
+                        ray.polarization = reflected.state;
+                        reflectedFraction *= reflected.fraction;
+                    }
+                    out.absorbedPower += ray.power * (1 - reflectedFraction);
+                    ray.power *= reflectedFraction;
                     if (object.interaction == Interaction::Diffuse) {
                         kind = 2;
                         if (ray.direction.dot(normal) > 0)
@@ -392,30 +448,54 @@ SceneTrace traceScene(const Scene& scene, const Catalog& catalog,
                         ray.direction = (tangent * (rr * cos(a)) + bitangent * (rr * sin(a)) +
                                          normal * sqrt(1 - rr * rr))
                                             .unit();
+                        if (ray.polarization)
+                            ray.polarization = Polarization{transverseAxis(ray.direction, localX()), {}};
                     } else {
                         kind = 1;
                         ray.direction = reflect(ray.direction, normal);
                     }
                     if (ray.power < 1e-20) {
                         ++out.absorbed;
+                        out.absorbedPower += ray.power;
                         ended = true;
                         break;
                     }
                 } else {
                     bool entering = ray.direction.dot(normal) < 0;
-                    double nextIndex =
-                        entering ? catalog.get(object.material).index(ray.wavelength) : 1;
+                    const auto* nextMedium = entering ? &catalog.get(object.material) : nullptr;
+                    const double nextIndex = nextMedium ? nextMedium->index(ray.wavelength) : 1;
                     Vec3 transmitted;
-                    if (!refract(ray.direction, normal, currentIndex, nextIndex, transmitted) ||
-                        u() < fresnel(ray.direction, normal, currentIndex, nextIndex)) {
+                    const bool canTransmit = refract(ray.direction, normal, currentIndex, nextIndex, transmitted);
+                    bool chooseReflection;
+                    if (ray.polarization || !coating.layers.empty()) {
+                        const auto film = coatingResponse(coating, catalog, currentIndex, nextIndex,
+                                                          cosine, ray.wavelength, !entering);
+                        const auto axis = incidence();
+                        const auto reflection = applyJones(ray.polarization, ray.direction, axis, film.reflected);
+                        const auto transmission = applyJones(ray.polarization, ray.direction, axis, film.transmitted);
+                        const double surviving = reflection.fraction + (canTransmit ? transmission.fraction : 0);
+                        out.absorbedPower += ray.power * (1 - std::min(1., surviving));
+                        ray.power *= std::min(1., surviving);
+                        if (ray.power == 0) {
+                            ++out.absorbed;
+                            ended = true;
+                            break;
+                        }
+                        chooseReflection = !canTransmit || u() * surviving < reflection.fraction;
+                        ray.polarization = chooseReflection ? reflection.state : transmission.state;
+                    } else chooseReflection = !canTransmit ||
+                        u() < fresnel(ray.direction, normal, currentIndex, nextIndex);
+                    if (chooseReflection) {
                         ray.direction = reflect(ray.direction, normal);
                         kind = 1;
                     } else {
                         ray.direction = transmitted;
                         currentIndex = nextIndex;
+                        absorption = nextMedium ? nextMedium->absorptionPerMm(ray.wavelength) : 0;
                     }
                 }
                 ray.origin = point + ray.direction * 1e-6;
+                segmentStart = point;
             }
             if (!ended) {
                 ++out.truncated;

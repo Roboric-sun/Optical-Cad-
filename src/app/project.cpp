@@ -69,9 +69,124 @@ static std::string string(QJsonObject o, const char* key) {
         throw std::invalid_argument(std::string("Missing string field: ") + key);
     return o[key].toString().toStdString();
 }
+static QJsonObject writeCoating(const Coating& coating) {
+    QJsonArray layers;
+    for (const auto& layer : coating.layers)
+        layers.append(QJsonObject{{"material", QString::fromStdString(layer.material)},
+                                  {"thicknessNm", layer.thicknessNm}, {"extinction", layer.extinction}});
+    QJsonObject result{{"layers", layers}};
+    if (coating.polarizer)
+        result["polarizer"] = QJsonObject{{"angleDegrees", coating.polarizer->angleDegrees},
+                                          {"leakage", coating.polarizer->leakage}};
+    return result;
+}
+static Coating readCoating(const QJsonValue& value, int version) {
+    const auto row = value.toObject();
+    if (version < 15 || !row["layers"].isArray() || row["layers"].toArray().size() > maximumFilmLayers)
+        throw std::invalid_argument("Некорректная структура покрытия в формате 15");
+    Coating coating;
+    for (const auto& value : row["layers"].toArray()) {
+        const auto layer = value.toObject();
+        coating.layers.push_back({string(layer, "material"), number(layer, "thicknessNm"),
+                                  number(layer, "extinction")});
+    }
+    if (row.contains("polarizer")) {
+        const auto polarizer = row["polarizer"].toObject();
+        coating.polarizer = LinearPolarizer{number(polarizer, "angleDegrees"), number(polarizer, "leakage")};
+    }
+    return coating;
+}
+static Vec3 readStokes(const QJsonValue& value, int version) {
+    if (version < 15) throw std::invalid_argument("Вектор Стокса требует формат 15");
+    const auto stokes = readVector(value);
+    if (!validStokes(stokes)) throw std::invalid_argument("Некорректный вектор Стокса");
+    return stokes;
+}
+static QJsonObject writeThermalStudy(const ThermalStudy& study) {
+    QJsonArray states;
+    for (const auto& state : study.states)
+        states.append(QJsonObject{{"name", QString::fromStdString(state.name)},
+            {"temperatureC", state.environment.temperatureC}, {"pressureKPa", state.environment.pressureKPa},
+            {"weight", state.weight}});
+    return {{"states", states}, {"airGapPpm", study.airGapPpm},
+        {"sensorMotionUmPerK", study.sensorMotionUmPerK}, {"minimumMotionUmPerK", study.minimumMotionUmPerK},
+        {"maximumMotionUmPerK", study.maximumMotionUmPerK}};
+}
+static ThermalStudy readThermalStudy(const QJsonValue& value, int version) {
+    const auto data = value.toObject();
+    const auto states = data["states"].toArray();
+    if (version < 16 || !data["states"].isArray() || states.isEmpty() ||
+        states.size() > qsizetype(maximumThermalStates))
+        throw std::invalid_argument("Температурные конфигурации требуют формат 16 и 1…51 строк");
+    ThermalStudy study;
+    for (const auto& row : states) {
+        const auto state = row.toObject();
+        study.states.push_back({string(state, "name"),
+            {number(state, "temperatureC"), number(state, "pressureKPa")}, number(state, "weight")});
+    }
+    study.airGapPpm = number(data, "airGapPpm");
+    study.sensorMotionUmPerK = number(data, "sensorMotionUmPerK");
+    study.minimumMotionUmPerK = number(data, "minimumMotionUmPerK");
+    study.maximumMotionUmPerK = number(data, "maximumMotionUmPerK");
+    study.validate();
+    return study;
+}
+static QJsonObject writeMaterialData(const MaterialData& data) {
+    QJsonObject row{{"source", QString::fromStdString(data.origin.source)},
+                    {"sha256", QString::fromStdString(data.origin.sha256)}};
+    if (data.thermal) {
+        const auto& t = *data.thermal;
+        row["thermal"] = QJsonArray{t.d0, t.d1, t.d2, t.e0, t.e1, t.lambdaTk, t.referenceC};
+    }
+    if (data.expansionPpm) row["expansionPpm"] = *data.expansionPpm;
+    if (data.ignoreExpansion) row["ignoreExpansion"] = true;
+    if (!data.transmission.empty()) {
+        QJsonArray points;
+        for (const auto& p : data.transmission)
+            points.append(QJsonArray{p.wavelengthUm, p.transmission, p.thicknessMm});
+        row["transmission"] = points;
+    }
+    return row;
+}
+static MaterialData readMaterialData(const QJsonValue& value, int version) {
+    if (version < 17 || !value.isObject())
+        throw std::invalid_argument("Свойства материалов требуют формат 17");
+    const auto row = value.toObject();
+    MaterialData data;
+    data.origin = {string(row, "source"), string(row, "sha256")};
+    const auto readArray = [](const QJsonValue& entry, int expected) {
+        const auto values = entry.toArray();
+        if (values.size() != expected) throw std::invalid_argument("Некорректная таблица данных материала");
+        for (const auto& item : values)
+            if (!item.isDouble()) throw std::invalid_argument("Некорректное число в данных материала");
+        return values;
+    };
+    if (row.contains("thermal")) {
+        const auto a = readArray(row["thermal"], 7);
+        data.thermal = ThermalIndexData{a[0].toDouble(), a[1].toDouble(), a[2].toDouble(), a[3].toDouble(),
+            a[4].toDouble(), a[5].toDouble(), a[6].toDouble()};
+    }
+    if (row.contains("expansionPpm")) data.expansionPpm = number(row, "expansionPpm");
+    if (row.contains("ignoreExpansion")) {
+        if (!row["ignoreExpansion"].isBool()) throw std::invalid_argument("Некорректный признак расширения");
+        data.ignoreExpansion = row["ignoreExpansion"].toBool();
+    }
+    if (row.contains("transmission")) {
+        const auto points = row["transmission"].toArray();
+        if (!row["transmission"].isArray() || points.size() > qsizetype(maximumTransmissionPoints))
+            throw std::invalid_argument("Некорректная таблица внутреннего пропускания");
+        for (const auto& point : points) {
+            const auto a = readArray(point, 3);
+            data.transmission.push_back({a[0].toDouble(), a[1].toDouble(), a[2].toDouble()});
+        }
+    }
+    return data;
+}
 QByteArray serializeProject(const Project& p) {
     QJsonArray materials, surfaces, fields, waves, objects, sources;
     bool indexOffsets=false;
+    bool polarized = false;
+    bool materialData = false;
     bool extended = p.system.fieldType == FieldType::RealImageHeight;
     if (p.optimization) for (const auto& variable : p.optimization->variables)
         extended |= int(variable.parameter) > int(VariableParameter::Defocus);
@@ -85,9 +200,10 @@ QByteArray serializeProject(const Project& p) {
                                      {"maxWavelength", m.maxWavelength}};
         if (m.schottFormula) { row["schott"] = numbers(m.schott); extended = true; }
         if(m.indexOffset!=0){row["indexOffset"]=m.indexOffset;indexOffsets=true;}
+        if (!m.data.empty()) { row["catalogData"] = writeMaterialData(m.data); materialData = true; }
         materials.append(row);
     }
-    bool freeform=false;
+    bool freeform=false, traceOptions=false;
     for (auto& s : p.system.surfaces) {
         const bool extra = std::any_of(s.asphere.begin() + 4, s.asphere.end(), [](double v) { return v != 0; }) ||
                            std::any_of(s.oddAsphere.begin(), s.oddAsphere.end(), [](double v) { return v != 0; });
@@ -107,6 +223,12 @@ QByteArray serializeProject(const Project& p) {
                                     {"decenter", vector(s.decenter)},
                                     {"tilt", vector(s.tilt)}};
         if (extra) row["oddAsphere"] = numbers(s.oddAsphere);
+        if (!s.clipSemiDiameter || s.clearRadius != 0 || s.coordinateOnly || s.idealFocalLength != 0 || s.obscurationOuter != 0) {
+            row["traceOptions"] = QJsonObject{{"clipSemiDiameter", s.clipSemiDiameter},
+                {"clearRadius", s.clearRadius}, {"coordinateOnly", s.coordinateOnly}, {"idealFocalLength", s.idealFocalLength},
+                {"obscurationInner", s.obscurationInner}, {"obscurationOuter", s.obscurationOuter}};
+            traceOptions = true;
+        }
         if(s.profile!=SurfaceProfile::Standard || s.aperture.shape!=ApertureShape::Circle || s.aperture.obscuration!=0)
             row["shape"]=QJsonObject{{"profile",int(s.profile)},{"rotationRadius",s.rotationRadius},
                 {"aperture",int(s.aperture.shape)},{"halfX",s.aperture.halfX},{"halfY",s.aperture.halfY},{"obscuration",s.aperture.obscuration}};
@@ -116,6 +238,7 @@ QByteArray serializeProject(const Project& p) {
             row["coordinates"]=QJsonObject{{"mode",int(a.mode)},{"order",int(a.order)},
                 {"shift",vector(a.shift)},{"tilt",vector(a.tilt)},{"reference",a.reference}};
         }
+        if (!s.coating.empty()) { row["coating"] = writeCoating(s.coating); polarized = true; }
         surfaces.append(row);
     }
     for (auto f : p.system.fields) {
@@ -126,8 +249,8 @@ QByteArray serializeProject(const Project& p) {
     }
     for (auto w : p.system.wavelengths)
         waves.append(QJsonArray{w.um, w.weight});
-    for (auto& o : p.scene.objects)
-        objects.append(QJsonObject{{"name", QString::fromStdString(o.name)},
+    for (auto& o : p.scene.objects) {
+        QJsonObject row{{"name", QString::fromStdString(o.name)},
                                    {"kind", int(o.kind)},
                                    {"interaction", int(o.interaction)},
                                    {"position", vector(o.pose.position)},
@@ -138,9 +261,12 @@ QByteArray serializeProject(const Project& p) {
                                    {"material", QString::fromStdString(o.material)},
                                    {"reflectivity", o.reflectivity},
                                    {"nx", o.nx},
-                                   {"ny", o.ny}});
-    for (auto& s : p.scene.sources)
-        sources.append(QJsonObject{{"name", QString::fromStdString(s.name)},
+                                   {"ny", o.ny}};
+        if (!o.coating.empty()) { row["coating"] = writeCoating(o.coating); polarized = true; }
+        objects.append(row);
+    }
+    for (auto& s : p.scene.sources) {
+        QJsonObject row{{"name", QString::fromStdString(s.name)},
                                    {"shape", int(s.shape)},
                                    {"distribution", int(s.distribution)},
                                    {"position", vector(s.pose.position)},
@@ -149,7 +275,10 @@ QByteArray serializeProject(const Project& p) {
                                    {"height", s.height},
                                    {"coneAngle", s.coneAngle},
                                    {"power", s.power},
-                                   {"wavelength", s.wavelength}});
+                                   {"wavelength", s.wavelength}};
+        if (s.inputStokes) { row["inputStokes"] = vector(*s.inputStokes); polarized = true; }
+        sources.append(row);
+    }
     auto& s = p.system;
     auto& n = p.scene;
     QJsonObject seq{{"name", QString::fromStdString(s.name)},
@@ -162,6 +291,7 @@ QByteArray serializeProject(const Project& p) {
                     {"objectDistance", s.objectDistance},
                     {"defocus", s.defocus},
                     {"pupilGrid", s.pupilGrid}};
+    if (s.inputStokes) { seq["inputStokes"] = vector(*s.inputStokes); polarized = true; }
     if (!s.solves.empty()) {
         QJsonArray solves;
         for (const auto& a : s.solves) {
@@ -178,7 +308,16 @@ QByteArray serializeProject(const Project& p) {
         }
         seq["solves"] = solves;
     }
-    if(usesPhysicalStop(s))seq["pupilDefinition"]="physical-stop-diameter";
+    if (s.rayAiming != RayAiming::Legacy) seq["rayAiming"] = int(s.rayAiming);
+    if (s.signedMirrorSpacing) seq["signedMirrorSpacing"] = true;
+    if (s.objectTilt.norm2() != 0) { seq["objectTilt"] = vector(s.objectTilt); traceOptions = true; }
+    if (s.imageTilt.norm2() != 0) { seq["imageTilt"] = vector(s.imageTilt); traceOptions = true; }
+    if (s.pupilApodization != 0) {
+        seq["pupilApodization"] = s.pupilApodization;
+        seq["apodizationFactor"] = s.apodizationFactor;
+        traceOptions = true;
+    }
+    if (usesPhysicalStop(s)) seq["pupilDefinition"] = "physical-stop-diameter";
     QJsonObject scene{{"name", QString::fromStdString(n.name)},
                       {"objects", objects},
                       {"sources", sources},
@@ -201,7 +340,7 @@ QByteArray serializeProject(const Project& p) {
         for(const auto& o:plan.operands)modernOptimization|=int(o.kind)>int(MeritKind::Throughput);
     }
     QJsonObject root{{"format", "optical-cad"},
-                                     {"version", freeform ? 13 : indexOffsets ? 12 : usesAdvancedSurfaces(s) ? 10 : hasCoordinates(s) ? 9 : modernOptimization ? 8 : extended ? 7 : s.fieldType != FieldType::Angle ? 6 : vignetting ? 5 : marginal ? 4 : curvature ? 3 : s.solves.empty() ? 1 : 2},
+                                     {"version", polarized ? 15 : traceOptions || s.rayAiming != RayAiming::Legacy || s.signedMirrorSpacing ? 14 : freeform ? 13 : indexOffsets ? 12 : usesAdvancedSurfaces(s) ? 10 : hasCoordinates(s) ? 9 : modernOptimization ? 8 : extended ? 7 : s.fieldType != FieldType::Angle ? 6 : vignetting ? 5 : marginal ? 4 : curvature ? 3 : s.solves.empty() ? 1 : 2},
                                      {"mode", p.mode},
                                      {"materials", materials},
                                      {"sequential", seq},
@@ -232,6 +371,11 @@ QByteArray serializeProject(const Project& p) {
         root["optimization"]=settings;
     }
     writeStudies(root,p);
+    if (p.thermalStudy) {
+        root["version"] = 16;
+        root["thermalStudy"] = writeThermalStudy(*p.thermalStudy);
+    }
+    if (materialData) root["version"] = 17;
     return QJsonDocument(root).toJson(QJsonDocument::Indented);
 }
 Project deserializeProject(const QByteArray& bytes, bool validate) {
@@ -240,13 +384,15 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
     if (error.error != QJsonParseError::NoError || !doc.isObject())
         throw std::invalid_argument("Invalid project JSON");
     auto root = doc.object();
-    if (root["format"] != "optical-cad" || (root["version"] != 1 && root["version"] != 2 && root["version"] != 3 && root["version"] != 4 && root["version"] != 5 && root["version"] != 6 && root["version"] != 7 && root["version"] != 8 && root["version"] != 9 && root["version"] != 10 && root["version"] != 11 && root["version"] != 12 && root["version"] != 13))
+    const auto version = root["version"];
+    if (root["format"] != "optical-cad" || !version.isDouble() ||
+        version.toDouble() != version.toInt() || version.toInt() < 1 || version.toInt() > 17)
         throw std::invalid_argument("Unsupported project format / version");
     Project p;
     p.mode = int(integer(root, "mode", 1));
     p.workspace = root["workspace"].toObject();
     auto mats = root["materials"].toArray();
-    if (mats.size() > 10000)
+    if (mats.size() > qsizetype(maximumCatalogMaterials))
         throw std::invalid_argument("Material catalog too large");
     for (auto val : mats) {
         auto j = val.toObject();
@@ -269,11 +415,31 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
             }
         }
         if(j.contains("indexOffset")){if(root["version"].toInt()<12)throw std::invalid_argument("Index offset requires format 12");m.indexOffset=number(j,"indexOffset");if(m.name=="AIR"&&m.indexOffset!=0)throw std::invalid_argument("AIR cannot have an offset; use a separate material");}
+        if (j.contains("catalogData")) {
+            if (m.name == "AIR") throw std::invalid_argument("Встроенный AIR нельзя заменить записью каталога");
+            m.data = readMaterialData(j["catalogData"], version.toInt());
+        }
         if (m.name != "AIR")
             p.catalog.add(m);
     }
     auto seq = root["sequential"].toObject();
     auto& s = p.system;
+    if (seq.contains("inputStokes")) s.inputStokes = readStokes(seq["inputStokes"], version.toInt());
+    if (seq.contains("rayAiming") || seq.contains("signedMirrorSpacing")) {
+        if (version.toInt() < 14 || (seq.contains("signedMirrorSpacing") && !seq["signedMirrorSpacing"].isBool()))
+            throw std::invalid_argument("Параметры наведения и знаковых промежутков требуют формат 14");
+        if (seq.contains("rayAiming")) s.rayAiming = RayAiming(integer(seq, "rayAiming", 3));
+        s.signedMirrorSpacing = seq["signedMirrorSpacing"].toBool();
+    }
+    if (seq.contains("objectTilt") || seq.contains("imageTilt") || seq.contains("pupilApodization")) {
+        if (version.toInt() < 14) throw std::invalid_argument("Параметры импорта требуют формат 14");
+        if (seq.contains("objectTilt")) s.objectTilt = readVector(seq["objectTilt"]);
+        if (seq.contains("imageTilt")) s.imageTilt = readVector(seq["imageTilt"]);
+        if (seq.contains("pupilApodization")) {
+            s.pupilApodization = integer(seq, "pupilApodization", 2);
+            s.apodizationFactor = number(seq, "apodizationFactor");
+        }
+    }
     if (seq.contains("fieldType")) {
         if (root["version"].toInt() < 6) throw std::invalid_argument("Field type metadata requires format 6 or newer");
         s.fieldType = FieldType(integer(seq, "fieldType", root["version"].toInt() >= 7 ? 3 : 2));
@@ -292,6 +458,19 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
         surf.radius = number(j, "radius");
         surf.thickness = number(j, "thickness");
         surf.semiDiameter = number(j, "semiDiameter");
+        if (j.contains("traceOptions")) {
+            const auto options = j["traceOptions"].toObject();
+            if (version.toInt() < 14 || !options["clipSemiDiameter"].isBool() || !options["coordinateOnly"].isBool())
+                throw std::invalid_argument("Отдельная апертура и служебная поверхность требуют формат 14");
+            surf.clipSemiDiameter = options["clipSemiDiameter"].toBool();
+            surf.clearRadius = number(options, "clearRadius");
+            surf.coordinateOnly = options["coordinateOnly"].toBool();
+            surf.idealFocalLength = number(options, "idealFocalLength");
+            if (options.contains("obscurationOuter")) {
+                surf.obscurationOuter = number(options, "obscurationOuter");
+                surf.obscurationInner = number(options, "obscurationInner");
+            }
+        }
         surf.conic = number(j, "conic");
         surf.material = string(j, "material");
         surf.transmission = number(j, "transmission");
@@ -330,6 +509,7 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
                 surf.oddAsphere[i] = odd[i].toDouble();
             }
         }
+        if (j.contains("coating")) surf.coating = readCoating(j["coating"], version.toInt());
         s.surfaces.push_back(surf);
     }
     if(usesPhysicalStop(s) && (root["version"].toInt()<9 || seq["pupilDefinition"]!="physical-stop-diameter"))throw std::invalid_argument("Coordinate projects require explicit physical STOP diameter");
@@ -404,6 +584,7 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
         o.reflectivity = number(j, "reflectivity");
         o.nx = int(integer(j, "nx", 512));
         o.ny = int(integer(j, "ny", 512));
+        if (j.contains("coating")) o.coating = readCoating(j["coating"], version.toInt());
         scene.objects.push_back(o);
     }
     for (auto val : ns["sources"].toArray()) {
@@ -419,6 +600,7 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
         src.coneAngle = number(j, "coneAngle");
         src.power = number(j, "power");
         src.wavelength = number(j, "wavelength");
+        if (j.contains("inputStokes")) src.inputStokes = readStokes(j["inputStokes"], version.toInt());
         scene.sources.push_back(src);
     }
     scene.rayCount = integer(ns, "rayCount", 5000000);
@@ -474,6 +656,7 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
         p.optimization = std::move(plan);
     }
     readStudies(root, p);
+    if (root.contains("thermalStudy")) p.thermalStudy = readThermalStudy(root["thermalStudy"], version.toInt());
     if (validate) validateProject(p);
     return p;
 }
@@ -485,9 +668,21 @@ void validateProject(const Project& p) {
     requireValid(p.system.validate(p.catalog));
     requireValid(p.scene.validate(p.catalog));
     if (p.optimization) requireValid(p.optimization->validate(p.system));
+    if (p.thermalStudy) p.thermalStudy->validate();
     const OpticalDesign base{p.system, p.catalog};
     if (p.tolerance) requireValid(p.tolerance->validate(base, p.configurations));
     else requireValid(validateConfigurations(base, p.configurations));
+}
+
+ThermalGeometryPlan thermalGeometryPlan(const Project& project, const ThermalStudy& study) {
+    auto plan = defaultThermalGeometryPlan(project.system, project.catalog, study);
+    if (project.optimization) {
+        auto variables = project.optimization->variables;
+        std::erase_if(variables, [](const auto& v) { return !thermalGeometryVariable(v.parameter); });
+        if (!variables.empty()) plan.variables = std::move(variables);
+        plan.iterations = project.optimization->iterations;
+    }
+    return plan;
 }
 
 void saveProject(const QString& path, const Project& p) {

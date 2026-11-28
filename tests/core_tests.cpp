@@ -15,6 +15,10 @@ size_t fieldChecks();
 size_t fieldTypeChecks();
 size_t releaseChecks();
 size_t apertureEdgeChecks();
+size_t coatingThermalChecks();
+size_t thermalStudyChecks();
+size_t catalogDataChecks();
+size_t thermalGeometryChecks();
 static size_t count = 0;
 static void check(bool condition, const char* name) {
     ++count;
@@ -377,6 +381,10 @@ int main() {
         count += fieldTypeChecks();
         count += releaseChecks();
         count += apertureEdgeChecks();
+        count += coatingThermalChecks();
+        count += thermalStudyChecks();
+        count += catalogDataChecks();
+        count += thermalGeometryChecks();
         std::cout << count << " physical checks passed\n";
         return 0;
     } catch (const std::exception& e) {

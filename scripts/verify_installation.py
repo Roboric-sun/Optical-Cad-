@@ -140,6 +140,31 @@ with tempfile.TemporaryDirectory(prefix="opticalcad-installation-") as temporary
             if not (package / "docs/ZEMAX_13_RU.md").is_file():
                 raise RuntimeError("Zemax import guide missing from package")
             result["batch_zemax"] = True
+            thermal = Project.load(package / "examples/singlet.optcad", executable=batch)
+            catalog = base / "каталог AGF.agf"
+            catalog.write_text(
+                "NM ACCEPTANCE_GLASS 1 0 1.5 60\nCD 2.25 0 0 0 0 0\nLD .4 .85\n"
+                "TD 1e-6 0 0 0 0 .14 25\nED 10 0 2.5 0 0\nIT .4 .8 10\nIT .75 .8 10\n",
+                encoding="utf-16",
+            )
+            thermal.import_agf(catalog)
+            thermal.system["surfaces"][0]["material"] = "ACCEPTANCE_GLASS"
+            thermal.set_thermal_study([("Холод", 0, 103, 1), ("Нагрев", 40, 99, 1)])
+            transmission = thermal.material_transmission("ACCEPTANCE_GLASS", .55, 20)["transmission"]
+            if abs(transmission - .64) > 1e-12:
+                raise RuntimeError("Installed batch did not reproduce AGF bulk transmission")
+            fitted = thermal.optimize_thermal_geometry(efl_tolerance_mm=.5)
+            if fitted["after"]["rms_focus_um"] >= fitted["before"]["rms_focus_um"]:
+                raise RuntimeError("Installed thermal geometry optimization did not improve the example")
+            source_efl = fitted["before"]["nominal_efl_mm"]
+            if any(abs(value - source_efl) > .5 for value in fitted["after"]["primary_efl_by_state_mm"]):
+                raise RuntimeError("Installed thermal optimization exceeded the EFL bound")
+            optimized_thermal = base / "термооптимизация.optcad"
+            thermal.save(optimized_thermal)
+            reopened = Project.load(optimized_thermal, executable=batch)
+            if reopened.data != thermal.data or reopened.data["version"] != 17:
+                raise RuntimeError("Installed batch failed to reopen thermal geometry and catalog data")
+            result["batch_thermal_geometry"] = True
         except subprocess.TimeoutExpired as error:
             def decoded(value):
                 return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
@@ -154,4 +179,4 @@ with tempfile.TemporaryDirectory(prefix="opticalcad-installation-") as temporary
         report.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if not result.get("ok"):
         raise RuntimeError(result)
-    print(f"Installation accepted on {sys.platform}: GUI editing, undo/redo, save/reopen, Python and descendant cancellation; 21 examples, shapes/apertures, local coordinates, DLS, spectral diffraction and Zemax import")
+    print(f"Installation accepted on {sys.platform}: GUI editing, undo/redo, save/reopen, Python and descendant cancellation; 21 examples, shapes/apertures, local coordinates, DLS, spectral diffraction, Zemax import and thermal geometry")
