@@ -526,32 +526,22 @@ Ray PreparedTrace::aim(Field f, double w, double px, double py) const {
 
     double start = s.objectDistance > 0 ? -s.objectDistance : -std::max(30.0, s.pupilDiameter * 2);
     Vec3 direction = Vec3{tan(f.x * deg), tan(f.y * deg), 1}.unit();
-    double A = 1, B = 0, C = 0, D = 1, n = 1;
-    bool centered = !physicalStop;
-    for (size_t i = 0; centered && i < s.stop; ++i) {
-        auto& a = s.surfaces[i];
-        if (a.kind == SurfaceKind::Mirror || a.tilt.norm2() > 0 || a.decenter.norm2() > 0) {
-            centered = false;
-            break;
+    auto aimingRadius = s.rayAiming == RayAiming::Real ? realStopRadius : paraxialStopRadius;
+    if (!importedAiming) {
+        double stopRadius = s.pupilDiameter / 2;
+        if (!physicalStop && std::none_of(s.surfaces.begin(), s.surfaces.begin() + s.stop,
+            [](const Surface& surface) {
+                return surface.kind == SurfaceKind::Mirror || surface.tilt.norm2() > 0 || surface.decenter.norm2() > 0;
+            })) {
+            const auto transfer = paraxialTransferToSurface(s, c, w, s.stop);
+            const double magnification = std::abs(transfer[0] + (s.objectDistance > 0 ? transfer[1] / s.objectDistance : 0));
+            if (magnification < 1e-10)
+                throw std::invalid_argument("Stop is at a pupil singularity");
+            stopRadius *= magnification;
         }
-        double next = a.kind == SurfaceKind::Stop ? n : c.get(a.material).index(w);
-        double power = a.radius == 0 ? 0 : (next - n) / a.radius;
-        C -= power * A;
-        D -= power * B;
-        n = next;
-        double t = a.thickness / n;
-        A += t * C;
-        B += t * D;
+        aimingRadius = {stopRadius, stopRadius, 0};
     }
-    // Convert the entrance pupil diameter to the physical stop footprint.
-    double magnification =
-        centered ? std::abs(A + (s.objectDistance > 0 ? B / s.objectDistance : 0)) : 1;
-    if (magnification < 1e-10)
-        throw std::invalid_argument("Stop is at a pupil singularity");
-    double physicalRadius = s.pupilDiameter / 2 * magnification;
-    const auto aimingRadius = s.rayAiming == RayAiming::Real ? realStopRadius : paraxialStopRadius;
-    const Vec3 stopTarget = importedAiming ? Vec3{px * aimingRadius.x, py * aimingRadius.y, 0}
-                                           : Vec3{px * physicalRadius, py * physicalRadius, 0};
+    const Vec3 stopTarget = {px * aimingRadius.x, py * aimingRadius.y, 0};
     double ax = stopTarget.x, ay = stopTarget.y;
     const bool localCoordinates=local;
     if (importedAiming) start = launchZ;
@@ -666,24 +656,35 @@ ParaxialTransfer centeredTransfer(const SequentialSystem& s, const Catalog& cat,
     auto& [A, B, C, D, n] = transfer;
     const bool automaticAxis = autoReflectAxis(s);
     int direction = 1;
+    bool rolled = false;
     for (size_t i = 0; i < end; ++i) {
         const auto& surface = s.surfaces[i];
         if (surface.tilt.norm2() > 0 || surface.decenter.norm2() > 0)
             throw std::invalid_argument("Для наклонённых и смещённых поверхностей используйте дифференциальный первый порядок");
-        if (surface.coordinates.mode != CoordinateMode::None || surface.profile != SurfaceProfile::Standard)
-            throw std::invalid_argument("Для локальных и неосесимметричных поверхностей используйте дифференциальный первый порядок");
-        const double before = n;
-        const int incomingDirection = direction;
-        if (surface.kind == SurfaceKind::Mirror) {
-            direction = -direction;
-            n = -n;
-        } else if (surface.kind == SurfaceKind::Refract) {
-            n = direction * cat.get(surface.material).index(w);
+        const auto& coordinates = surface.coordinates;
+        if (coordinates.mode != CoordinateMode::None) {
+            if (coordinates.mode != CoordinateMode::Relative || coordinates.shift.norm2() != 0 ||
+                coordinates.tilt.x != 0 || coordinates.tilt.y != 0 || !std::isfinite(coordinates.tilt.z))
+                throw std::invalid_argument("Для локальных и неосесимметричных поверхностей используйте дифференциальный первый порядок");
+            rolled |= coordinates.tilt.z != 0;
         }
-        const double power = surface.idealFocalLength != 0 ? std::abs(n) / surface.idealFocalLength
-            : surface.radius == 0 ? 0 : (n - before) / (surface.radius * (automaticAxis ? incomingDirection : 1));
-        C -= power * A;
-        D -= power * B;
+        if (!surface.coordinateOnly && (surface.profile != SurfaceProfile::Standard ||
+            (rolled && surface.aperture.shape != ApertureShape::Circle)))
+            throw std::invalid_argument("Для локальных и неосесимметричных поверхностей используйте дифференциальный первый порядок");
+        if (!surface.coordinateOnly) {
+            const double before = n;
+            const int incomingDirection = direction;
+            if (surface.kind == SurfaceKind::Mirror) {
+                direction = -direction;
+                n = -n;
+            } else if (surface.kind == SurfaceKind::Refract) {
+                n = direction * cat.get(surface.material).index(w);
+            }
+            const double power = surface.idealFocalLength != 0 ? std::abs(n) / surface.idealFocalLength
+                : surface.radius == 0 ? 0 : (n - before) / (surface.radius * (automaticAxis ? incomingDirection : 1));
+            C -= power * A;
+            D -= power * B;
+        }
         if (i + 1 < s.surfaces.size()) {
             const double gap = automaticAxis && direction < 0 ? -std::abs(surface.thickness) : surface.thickness;
             A += (gap / n) * C;

@@ -58,6 +58,34 @@ int main(int argc,char** argv) {
         changed=bytes;changed.replace("DISZ INFINITY","DISZ 200");changed.replace("FTYP 0","FTYP 1");
         const auto finite=importZemax(changed);
         check(finite.system.objectDistance==200 && finite.system.fieldType==FieldType::ObjectHeight,"finite object height preserved");
+        auto finiteWithGap = changed;
+        for (int row : {3, 2, 1})
+            finiteWithGap.replace("SURF " + QByteArray::number(row) + "\n", "SURF " + QByteArray::number(row + 1) + "\n");
+        finiteWithGap.replace("SURF 2\n", "SURF 1\nTYPE STANDARD\nCURV 0\nDISZ 5\nDIAM 12.5\nSURF 2\n");
+        for (bool floatingAperture : {false, true}) {
+            auto prescription = finiteWithGap;
+            if (floatingAperture) prescription.replace("ENPD 10", "FLOA");
+            const auto plane = importZemax(prescription);
+            const auto planeSpot = spot(plane.system, plane.catalog, {}, 9);
+            check(!planeSpot.traceFailed(), "Reference plane traces the finite-conjugate pencil");
+            for (const auto* transform : {"COORDBRK", "COORDBRK\nPARM 5 30"}) {
+                auto changedFrame = prescription;
+                changedFrame.replace("SURF 1\nTYPE STANDARD", QByteArray("SURF 1\nTYPE ") + transform);
+                const auto local = importZemax(changedFrame);
+                check(local.system.surfaces[0].coordinateOnly, "Coordinate row remains optically inactive");
+                near(local.system.pupilDiameter, plane.system.pupilDiameter, 1e-12,
+                     "Coaxial coordinate break preserves finite-conjugate EPD for ENPD and FLOA");
+                const auto localSpot = spot(local.system, local.catalog, {}, 9);
+                check(!localSpot.traceFailed() && localSpot.samples.size() == planeSpot.samples.size(),
+                      "Coaxial coordinate break preserves ray throughput");
+                near(localSpot.rms, planeSpot.rms, 1e-10, "Coaxial coordinate break preserves spot RMS");
+            }
+            for (const auto* transform : {"COORDBRK\nPARM 1 1", "COORDBRK\nPARM 4 3"}) {
+                auto noncoaxial = prescription;
+                noncoaxial.replace("SURF 1\nTYPE STANDARD", QByteArray("SURF 1\nTYPE ") + transform);
+                rejects(noncoaxial, "Noncoaxial pre-stop transfer requires a differential pupil model");
+            }
+        }
         changed.replace("STOP\n","");changed.replace("SURF 2\n","SURF 2\nSTOP\n");
         const double A=1-5/n*(n-1)/50, B=5/n;
         near(importZemax(changed).system.pupilDiameter,10*std::abs(A/(A+B/200)),1e-12,"finite-conjugate entrance pupil plane converted");
@@ -105,7 +133,7 @@ int main(int argc,char** argv) {
               "Coating import produces an explicit warning");
         changed=bytes;changed.replace("ENPD 10","FLOA");
         near(importZemax(changed).system.pupilDiameter,25,1e-12,"FLOA uses physical stop diameter");
-        const auto floating = importZemax(R"(MODE SEQ
+        const QByteArray floatingPrescription = R"(MODE SEQ
 UNIT MM
 FLOA
 FTYP 0 0 1 1 0 0 0
@@ -129,19 +157,32 @@ SURF 2
 STOP
 TYPE STANDARD
 CURV 0
-DISZ 50
+DISZ 45
 DIAM 5
 SURF 3
 TYPE STANDARD
 CURV 0
 DISZ 0
 DIAM 0
-)");
-        near(floating.system.pupilDiameter, 20, 1e-12, "FLOA includes paraxial power before STOP");
-        const auto edge = trace(floating.system, floating.catalog,
-            pupilRay(floating.system, floating.catalog, {}, .55, 0, 1), false, floating.system.stop, false);
-        check(edge.status == TraceStatus::Complete, "FLOA marginal ray reaches STOP");
-        near(edge.exitPoint.y, 5, 1e-12, "FLOA entrance diameter reaches the physical stop edge");
+)";
+        for (bool clipStop : {false, true}) {
+            auto prescription = floatingPrescription;
+            if (clipStop) prescription.replace("DIAM 5\n", "DIAM 5\nCLAP 0 5\n");
+            auto floating = importZemax(prescription);
+            near(floating.system.pupilDiameter, 20, 1e-12, "FLOA includes paraxial power before STOP");
+            for (const auto mode : {RayAiming::Legacy, RayAiming::Off, RayAiming::Paraxial, RayAiming::Real}) {
+                auto& system = floating.system;
+                system.rayAiming = mode;
+                const auto edge = trace(system, floating.catalog, pupilRay(system, floating.catalog, {}, .55, 0, 1),
+                                        false, system.stop, clipStop);
+                check(edge.status == TraceStatus::Complete, "FLOA marginal ray reaches STOP in every aiming mode");
+                near(edge.exitPoint.y, 5, 1e-8, "FLOA marginal ray reaches the physical stop edge");
+                const auto defocused = spot(system, floating.catalog, {}, 33);
+                check(!defocused.traceFailed() && defocused.samples.size() == 797,
+                      "The stop passes the entire FLOA pencil in every aiming mode");
+                near(defocused.rms, .351956, 1e-6, "All four aiming modes give the expected defocused RMS");
+            }
+        }
         changed=bytes;changed.replace("TOL\nTOFF 0 0 0 0 0 0 0","TOL TOFF 0 0 0 0 0 0 0");
         check(importZemax(changed).system.surfaces.size()==2,"Zemax 13 compound tolerance header accepted");
         changed.replace("TOL TOFF 0 0 0 0 0 0 0","TOL TOFF 0 0 1 0 0 0 0");

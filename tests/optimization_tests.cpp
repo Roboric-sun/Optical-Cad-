@@ -93,6 +93,27 @@ size_t optimizationChecks() {
     focused.fields = {{0, 0, 1}};
     focused.wavelengths = {{.5875618, 1}};
     focused.primary = 0;
+    auto allFields = focused;
+    allFields.fields = s.fields;
+    const double focus = autofocusAllFields(allFields, catalog, 9);
+    close(focus, 51.64763997, 1e-7, "Common autofocus matches the singlet regression case");
+    for (const double scale : {1e-305, 1e307}) {
+        auto scaled = allFields;
+        scaled.wavelengths[0].weight = scale;
+        close(autofocusAllFields(scaled, catalog, 9), focus, 1e-10,
+              "Common autofocus is invariant to the scale of a single wavelength weight");
+    }
+    auto weighted = s;
+    weighted.fields[0].weight = 2;
+    weighted.wavelengths.back().weight = .5;
+    const double weightedFocus = autofocusAllFields(weighted, catalog, 9);
+    for (const double scale : {1e-305, 1e307}) {
+        auto scaled = weighted;
+        for (auto& wave : scaled.wavelengths) wave.weight *= scale;
+        for (auto& field : scaled.fields) field.weight *= scale;
+        close(autofocusAllFields(scaled, catalog, 9), weightedFocus, 1e-10,
+              "Common autofocus preserves relative spectral and field weights at extreme scales");
+    }
     autofocus(focused, catalog);
     focused.surfaces.back().thickness += 4;
     OptimizationPlan focusPlan;
