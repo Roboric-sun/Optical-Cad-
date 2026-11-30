@@ -1,9 +1,11 @@
-# Optical CAD
+# Optical CAD — дипломная работа
+
+Дипломная версия **1.9.0**. Система позволяет задать оптическую схему, проследить ход лучей и оценить качество изображения. Расчётное ядро реализовано на C++20, графический интерфейс — на Qt 6.
 
 Импорт из Zemax: **Файл → Импорт Zemax ZMX…**. Поддерживаемые схемы, ограничения и Python API: [импорт Zemax 13](docs/ZEMAX_13_RU.md).
 
-[![Скачать для Windows](https://img.shields.io/badge/Скачать-Windows_x64-0078D4?style=for-the-badge)](https://github.com/Roboric-sun/Optical-Cad-/releases/latest/download/OpticalCAD-Setup-Windows-x64.exe)
-[![Скачать для macOS](https://img.shields.io/badge/Скачать-macOS_Apple_Silicon-333333?style=for-the-badge)](https://github.com/Roboric-sun/Optical-Cad-/releases/latest/download/OpticalCAD-macOS-arm64.zip)
+[![Скачать для Windows](https://img.shields.io/badge/Скачать-Windows_x64-0078D4?style=for-the-badge)](https://github.com/Roboric-sun/Optical-Cad-/releases/download/desktop-48-1/OpticalCAD-Setup-Windows-x64.exe)
+[![Скачать для macOS](https://img.shields.io/badge/Скачать-macOS_Apple_Silicon-333333?style=for-the-badge)](https://github.com/Roboric-sun/Optical-Cad-/releases/download/desktop-48-1/OpticalCAD-macOS-arm64.zip)
 
 ## Скачать и установить
 
@@ -11,19 +13,15 @@
 
 **macOS Apple Silicon:** скачайте архив кнопкой выше, распакуйте и откройте `optical_cad.app`. Пакеты пока без сертификата издателя и нотариализации Apple, поэтому система может показать предупреждение безопасности. Для встроенной Python-консоли отдельно нужен Python 3.
 
-Основной выпуск — **1.9.0**. Кнопки ведут к последним проверенным установщикам. Все выпуски и контрольные суммы: [Releases](https://github.com/Roboric-sun/Optical-Cad-/releases).
+## Материалы для защиты
 
-## Как ориентироваться в GitHub
-
-| Что нужно | Куда перейти |
+| Материал | Ссылка |
 |---|---|
-| Установить программу на Windows или Mac | [Готовые установщики в Releases](https://github.com/Roboric-sun/Optical-Cad-/releases/latest) |
-| Посмотреть исходники выпущенной версии | [main](https://github.com/Roboric-sun/Optical-Cad-/tree/main) |
-| Разрабатывать и проверять следующие исправления | [development](https://github.com/Roboric-sun/Optical-Cad-/tree/development) |
-
-Постоянных веток две: `main` и `development`. Временные рабочие ветки `codex/...` создаются для конкретной задачи, направляются через PR в `development` и удаляются после объединения. Проверенный выпуск переносится из `development` в `main`; существующий GitHub Actions собирает установщики и публикует Release.
-
-Старые ветки версий 1.0–1.5 объединены в общую историю. [Правила работы и сохранённые точки версий](docs/GIT_WORKFLOW_RU.md). Для установки используйте стабильный выпуск из Releases. Версия 1.9.0 поддерживает анализ афокальных и виртуальных сопряжений, угловую оптимизацию и расчёт допусков. [Изменения 1.9](docs/CHANGELOG.md).
+| Исходный код версии 1.9.0 | [Снимок исходников](https://github.com/Roboric-sun/Optical-Cad-/tree/03c30b2a3593c8683fdc63c4caeb2e227fdfb5bf) |
+| Установщики и контрольные суммы | [Выпуск 1.9.0](https://github.com/Roboric-sun/Optical-Cad-/releases/tag/desktop-48-1) |
+| Схемы для демонстрации | [Примеры](examples/) |
+| Методика проверки | [Тестирование](docs/TESTING.md) |
+| Возможности и ограничения расчётов | [История изменений](docs/CHANGELOG.md) |
 
 [![Build and validate](https://github.com/Roboric-sun/Optical-Cad-/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/Roboric-sun/Optical-Cad-/actions/workflows/build.yml)
 
