@@ -12,6 +12,8 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
     const Project& model = result->project;
     const int field = result->field;
     auto errors = model.system.validate(model.catalog);
+    const auto warning = zemaxAnalysisWarning(model.workspace);
+    result->geometryWarning = warning;
     const bool angular = model.system.afocalImageSpace;
     const auto importWarnings = model.workspace["zemaxImport"].toObject()["warnings"].toArray();
     for (const auto& warning : importWarnings) {
@@ -67,7 +69,7 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
                     result->curves[2] = chromaticFocus(model.system, model.catalog);
                 } catch (...) {
                 }
-                if (!result->spots[field].traceFailed()) result->curves[3] = geometricMTF(result->spots[field]);
+                if (!result->spots[field].traceFailed() || (!warning.isEmpty() && std::isfinite(result->spots[field].rms))) result->curves[3] = geometricMTF(result->spots[field]);
             }
             QString focus;
             if (angular) {
@@ -99,7 +101,7 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
             if (model.system.virtualImage) focus += " · Виртуальное изображение";
             if (spot.launched && spot.samples.size() < spot.launched)
                 focus += QString(" · Лучи %1/%2").arg(spot.samples.size()).arg(spot.launched);
-            if (spot.traceFailed()) focus += " · Ошибка трассировки";
+            if (spot.traceFailed()) focus += !warning.isEmpty() && std::isfinite(spot.rms) ? " · Недостоверный RMS по дошедшим лучам" : " · Ошибка трассировки";
             else if (!std::isfinite(spot.rms)) focus += " · На изображении нет мощности";
             const auto clear = clearSemiDiameters(resolvedSystem(model.system, model.catalog));
             int trimmed = 0;
@@ -120,7 +122,7 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
                     .arg(focus)
                     .arg(model.system.fields.size())
                     .arg(model.system.wavelengths.size())
-                    .arg(!spot.traceFailed() && std::isfinite(spot.rms)
+                    .arg((!spot.traceFailed() || !warning.isEmpty()) && std::isfinite(spot.rms)
                              ? QString::number(spot.rms * (angular ? arcminutesPerRadian : 1000), 'f', 3)
                              : QStringLiteral("—"))
                     .arg(angular ? "угл. мин" : "мкм");

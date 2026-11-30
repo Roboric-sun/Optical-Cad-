@@ -129,7 +129,7 @@ QJsonObject optimizeThermalRequest(Project& project, const QJsonObject& options)
     return result;
 }
 }
-QJsonObject executeRequest(const QJsonObject& request) {
+static QJsonObject calculateRequest(const QJsonObject& request) {
     const auto operation=request["operation"].toString();
     if(operation=="import_zemax") {
         if(!request["data"].isString()) throw std::invalid_argument("import_zemax requires ZMX text in data");
@@ -291,7 +291,12 @@ QJsonObject executeRequest(const QJsonObject& request) {
                 {"chief_ray_failed",sp.chiefFailed}};
             const bool validSpot = !sp.traceFailed() && std::isfinite(sp.rms);
             item["spot_status"] = sp.traceFailed() ? "trace_failed" : validSpot ? "ok" : "no_power";
-            if (validSpot) {
+            const bool partial = sp.traceFailed() && std::isfinite(sp.rms) && !zemaxAnalysisWarning(project.workspace).isEmpty();
+            if (partial) {
+                item["spot_status"] = "partial";
+                item["analysis_warning"] = "Недостоверный результат: RMS и центр рассчитаны только по дошедшим лучам.";
+            }
+            if (validSpot || partial) {
                 const double scale = s.afocalImageSpace ? arcminutesPerRadian : 1;
                 item[rmsKey] = sp.rms * scale;
                 item[centroidKey] = s.afocalImageSpace
@@ -413,5 +418,17 @@ QJsonObject executeRequest(const QJsonObject& request) {
     else throw std::invalid_argument("Unknown operation: "+operation.toStdString());
     if(operation=="autofocus"||operation=="optimize")
         result["project"]=QJsonDocument::fromJson(serializeProject(project)).object();
+    return result;
+}
+
+QJsonObject executeRequest(const QJsonObject& request) {
+    auto result = calculateRequest(request);
+    const auto workspace = request.value("project").toObject().value("workspace").toObject();
+    const auto warning = zemaxAnalysisWarning(workspace);
+    if (!warning.isEmpty()) {
+        result["experimental"] = true;
+        result["analysis_warning"] = warning;
+        result["import_warnings"] = workspace.value("zemaxImport").toObject().value("warnings").toArray();
+    }
     return result;
 }

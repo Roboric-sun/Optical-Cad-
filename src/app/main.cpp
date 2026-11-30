@@ -10,7 +10,7 @@ int main(int argc, char** argv) {
         if (QString::fromLocal8Bit(argv[i]) == "--verify-installation")
             QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication app(argc, argv);
-    QApplication::setApplicationName("Optical CAD");
+    QApplication::setApplicationName("Optical CAD Zemax Test");
     QApplication::setOrganizationName("OpticalCAD");
     Window window;
     const auto args = app.arguments();

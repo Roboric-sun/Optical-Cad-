@@ -44,7 +44,7 @@ RayFan rayFan(const SequentialSystem& sys, const Catalog& cat, Field field, int 
     out.tangentialAxis = radial.norm() > 1e-12 ? radial.unit() : Vec3{0, 1, 0};
     out.sagittalAxis = {out.tangentialAxis.y, -out.tangentialAxis.x, 0};
     out.angular = sys.afocalImageSpace;
-    if(!out.angular && (hasCoordinates(sys)||usesAdvancedSurfaces(sys)))
+    if(!sys.experimentalZemaxAnalysis && !out.angular && (hasCoordinates(sys)||usesAdvancedSurfaces(sys)))
         throw std::invalid_argument("Ray fan локальных систем ещё не аттестован");
     const PreparedTrace geometry(sys,cat);
     const auto measure = [&](double wave, double px, double py) -> std::optional<Vec3> {
@@ -236,7 +236,7 @@ static void requireWaveOptics(const SequentialSystem& s) {
     if (s.inputStokes || std::any_of(s.surfaces.begin(), s.surfaces.end(),
             [](const Surface& surface) { return !surface.coating.empty(); }))
         throw std::invalid_argument("OPD/PSF/MTF с покрытиями и поляризацией требуют векторного волнового расчёта");
-    if (hasCoordinates(s) || usesAdvancedSurfaces(s))
+    if (!s.experimentalZemaxAnalysis && (hasCoordinates(s) || usesAdvancedSurfaces(s)))
         throw std::invalid_argument("OPD/PSF/MTF этих профилей/масок/координат ещё не аттестованы; используйте геометрический анализ");
 }
 Wavefront wavefront(const SequentialSystem& s, const Catalog& c, Field f, int grid) {
@@ -624,7 +624,7 @@ OptimizationResult optimizeRadii(SequentialSystem& system, const Catalog& c, siz
     return out;
 }
 AnalysisCurve longitudinalAberration(const SequentialSystem& s, const Catalog& c, int samples) {
-    if(hasCoordinates(s)||usesAdvancedSurfaces(s))throw std::invalid_argument("Этот осевой анализ локальных систем ещё не аттестован");
+    if(!s.experimentalZemaxAnalysis && (hasCoordinates(s)||usesAdvancedSurfaces(s)))throw std::invalid_argument("Этот осевой анализ локальных систем ещё не аттестован");
     if (!s.solves.empty()) return longitudinalAberration(resolvedSystem(s, c), c, samples);
     if (samples < 2 || samples > 1001) throw std::invalid_argument("Longitudinal sample count must be 2–1001");
     AnalysisCurve out;
@@ -644,7 +644,7 @@ AnalysisCurve longitudinalAberration(const SequentialSystem& s, const Catalog& c
     return out;
 }
 AnalysisCurve fieldCurvature(const SequentialSystem& s, const Catalog& c) {
-    if(hasCoordinates(s)||usesAdvancedSurfaces(s))throw std::invalid_argument("Этот осевой анализ локальных систем ещё не аттестован");
+    if(!s.experimentalZemaxAnalysis && (hasCoordinates(s)||usesAdvancedSurfaces(s)))throw std::invalid_argument("Этот осевой анализ локальных систем ещё не аттестован");
     if (!s.solves.empty()) return fieldCurvature(resolvedSystem(s, c), c);
     AnalysisCurve out;
     out.y.resize(2);
@@ -677,7 +677,7 @@ AnalysisCurve fieldCurvature(const SequentialSystem& s, const Catalog& c) {
     return out;
 }
 AnalysisCurve chromaticFocus(const SequentialSystem& s, const Catalog& c, int samples) {
-    if(hasCoordinates(s)||usesAdvancedSurfaces(s))throw std::invalid_argument("Этот осевой анализ локальных систем ещё не аттестован");
+    if(!s.experimentalZemaxAnalysis && (hasCoordinates(s)||usesAdvancedSurfaces(s)))throw std::invalid_argument("Этот осевой анализ локальных систем ещё не аттестован");
     if (!s.solves.empty()) return chromaticFocus(resolvedSystem(s, c), c, samples);
     if (samples < 2 || samples > 1001 || s.primary >= s.wavelengths.size())
         throw std::invalid_argument("Invalid chromatic-focus sampling or primary wavelength");

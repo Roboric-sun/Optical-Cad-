@@ -148,6 +148,7 @@ struct SequentialSystem {
     std::optional<Vec3> inputStokes = std::nullopt;
     bool virtualImage = false; // extend the outgoing rays to a virtual image plane
     bool afocalImageSpace = false; // analyze exit directions instead of a finite image
+    bool experimentalZemaxAnalysis = false; // derived from ZMX provenance on import and load
     double imageZ() const;
     double imageZ(const Catalog&) const;
     std::vector<double> vertices() const;

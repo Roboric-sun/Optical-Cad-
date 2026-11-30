@@ -3248,7 +3248,8 @@ void Window::exportCSV() {
         }
     } else if (view == View::RMS) {
         const QString fieldUnit = d.project.system.fieldType == FieldType::Angle ? "deg" : "mm";
-        line(QString("field,x_%1,y_%1,RMS_%2,valid_rays,launched_rays")
+        const bool zemax = !zemaxAnalysisWarning(d.project.workspace).isEmpty();
+        line(QString("field,x_%1,y_%1,RMS_%2,valid_rays,launched_rays" + QString(zemax ? ",spot_status" : ""))
                  .arg(fieldUnit, d.angularSpots ? "arcmin" : "um"));
         const double scale = d.angularSpots ? arcminutesPerRadian : 1000;
         for (size_t i = 0; i < d.spots.size(); ++i)
@@ -3256,10 +3257,10 @@ void Window::exportCSV() {
                      .arg(i + 1)
                      .arg(d.project.system.fields[i].x)
                      .arg(d.project.system.fields[i].y)
-                     .arg(d.spots[i].traceFailed() || !std::isfinite(d.spots[i].rms)
+                     .arg((!zemax && d.spots[i].traceFailed()) || !std::isfinite(d.spots[i].rms)
                          ? QString() : QString::number(d.spots[i].rms * scale, 'g', 14))
                      .arg(d.spots[i].samples.size())
-                     .arg(d.spots[i].launched));
+                     .arg(d.spots[i].launched) + (zemax ? (!std::isfinite(d.spots[i].rms) ? ",unavailable" : d.spots[i].traceFailed() ? ",partial" : ",ok") : ""));
     } else if (view == View::Layout) {
         line("field,ray,segment,x_mm,y_mm,z_mm");
         for (size_t f = 0; f < d.project.system.fields.size(); ++f)

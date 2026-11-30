@@ -84,7 +84,10 @@ class Project:
         except ValueError as error:
             raise OpticalCADError(process.stderr or "Batch process returned invalid JSON") from error
         if process.returncode or not response.get("ok"):
-            raise OpticalCADError(response.get("error", process.stderr))
+            message = response.get("error", process.stderr)
+            if response.get("analysis_warning"):
+                message += " · " + response["analysis_warning"]
+            raise OpticalCADError(message)
         result = response["result"]
         if "project" in result:
             self.data = result["project"]

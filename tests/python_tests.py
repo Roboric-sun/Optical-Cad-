@@ -14,7 +14,13 @@ with tempfile.TemporaryDirectory() as tmp:
     p = Project.load(root / "examples/singlet.optcad", executable=binary)
     zemax = Project.import_zemax(root / "examples/zemax/singlet.zmx", executable=binary)
     assert len(zemax.system["surfaces"]) == 2
-    assert zemax.analyze(pupil_grid=9)["efl_mm"] > 0
+    report = zemax.analyze(pupil_grid=9)
+    assert report["efl_mm"] > 0 and report["experimental"] and report["analysis_warning"]
+    masked = tmp / "rectangular.zmx"
+    masked.write_text((root / "examples/zemax/singlet.zmx").read_text().replace("FLAP 0 12.5 0", "SQAP 10 10"))
+    rectangular = Project.import_zemax(masked, executable=binary)
+    wave = rectangular.wavefront(pupil_grid=9)
+    assert wave["experimental"] and math.isfinite(wave["rms_mm"])
     encoded_zmx = tmp / "кириллица.ZMX"
     encoded_zmx.write_text((root / "examples/zemax/singlet.zmx").read_text().replace("Front", "Передняя"), encoding="utf-16")
     assert Project.import_zemax(encoded_zmx, executable=binary).system["surfaces"][0]["name"] == "Передняя"
@@ -378,6 +384,13 @@ tir.system["surfaces"][0].update(radius=12, thickness=10, material="N-SF66")
 tir.system["surfaces"][1].update(radius=-8, thickness=15)
 field = tir.analyze(pupil_grid=33)["fields"][0]
 assert field["spot_status"] == "trace_failed" and .85 <= field["survived"] / field["launched"] < .9
+assert field["rms_mm"] is None
+tir.data.setdefault("workspace", {})["zemaxImport"] = {"warnings": ["Проверить модель"]}
+partial = tir.analyze(pupil_grid=33)
+field = partial["fields"][0]
+assert partial["experimental"] and partial["import_warnings"] == ["Проверить модель"]
+assert field["spot_status"] == "partial" and math.isfinite(field["rms_mm"]) and field["analysis_warning"]
+del tir.data["workspace"]["zemaxImport"]
 tir.data["optimization"] = {
     "variables": [{"parameter": 7, "surface": 0, "lower": -1, "upper": 1, "step": .1}],
     "operands": [{"kind": 0, "field": 0, "target": 0, "scale": 1, "weight": 1,

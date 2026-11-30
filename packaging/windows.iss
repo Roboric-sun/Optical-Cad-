@@ -3,13 +3,13 @@
 #endif
 
 [Setup]
-AppId={{48B17648-C3C9-4C50-A821-073CDE587B65}
-AppName=Optical CAD
+AppId={{901BD2B5-E011-46E4-A67E-7DBB6059AD57}
+AppName=Optical CAD Zemax Test
 AppVersion={#AppVersion}
 AppPublisher=Roboric-sun
 AppPublisherURL=https://github.com/Roboric-sun/Optical-Cad-
-DefaultDirName={localappdata}\Programs\Optical CAD
-DefaultGroupName=Optical CAD
+DefaultDirName={localappdata}\Programs\Optical CAD Zemax Test
+DefaultGroupName=Optical CAD Zemax Test
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -33,8 +33,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\release\*"; DestDir: "{app}"; Excludes: "*.zip"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Optical CAD"; Filename: "{app}\bin\optical_cad.exe"; WorkingDir: "{app}"
-Name: "{autodesktop}\Optical CAD"; Filename: "{app}\bin\optical_cad.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{group}\Optical CAD Zemax Test"; Filename: "{app}\bin\optical_cad.exe"; WorkingDir: "{app}"
+Name: "{autodesktop}\Optical CAD Zemax Test"; Filename: "{app}\bin\optical_cad.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\bin\optical_cad.exe"; Description: "{cm:LaunchProgram,Optical CAD}"; Flags: nowait postinstall skipifsilent

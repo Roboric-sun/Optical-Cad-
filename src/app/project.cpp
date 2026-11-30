@@ -710,6 +710,7 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
         plan.refocus = j["refocus"].toBool();
         p.optimization = std::move(plan);
     }
+    p.system.experimentalZemaxAnalysis = !zemaxAnalysisWarning(p.workspace).isEmpty();
     readStudies(root, p);
     if (root.contains("thermalStudy")) p.thermalStudy = readThermalStudy(root["thermalStudy"], version.toInt());
     if (validate) validateProject(p);

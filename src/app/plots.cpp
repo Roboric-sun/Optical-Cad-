@@ -239,6 +239,16 @@ void PlotWidget::paintEvent(QPaintEvent*) {
         return;
     }
     auto& d = *data_;
+    const auto warning = zemaxAnalysisWarning(d.project.workspace);
+    if (!warning.isEmpty()) {
+        const QRectF banner(area.left(), area.top(), area.width(), 32);
+        p.save();
+        p.fillRect(banner, QColor("#fff3cd"));
+        p.setPen(QColor("#79530a"));
+        p.drawText(banner.adjusted(4, 0, -4, 0), Qt::AlignVCenter | Qt::TextWordWrap, warning);
+        p.restore();
+        area.setTop(banner.bottom() + 4);
+    }
     auto& cat = d.project.catalog;
     SequentialSystem physical;
     try { physical = resolvedSystem(d.project.system, cat); }
@@ -641,7 +651,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
         p.restore();
         p.setPen(QColor("#637b8e"));
         p.drawText(QRectF(area.left() + 10, area.top() + 8, 350, 20),
-                   (sp.traceFailed() ? QString("Ошибка трассировки · RMS недоступен")
+                   (sp.traceFailed() ? (warning.isEmpty() ? QString("Ошибка трассировки · RMS недоступен") : QString("Недостоверный RMS %1 %2").arg(sp.rms * units, 0, 'g', 5).arg(unit))
                                      : QString("RMS %1 %2").arg(sp.rms * units, 0, 'g', 5).arg(unit))
                        + QString(" · лучи %1/%2").arg(sp.samples.size()).arg(sp.launched));
         if (sp.samples.size() < sp.launched) {
@@ -890,7 +900,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
         std::vector<size_t> order;
         for (size_t i = 0; i < d.spots.size(); ++i) {
             const auto& spot = d.spots[i];
-            if (!spot.traceFailed() && std::isfinite(spot.rms)) limit = std::max(limit, spot.rms * 1.2 * scale);
+            if ((!spot.traceFailed() || !warning.isEmpty()) && std::isfinite(spot.rms)) limit = std::max(limit, spot.rms * 1.2 * scale);
             maxField = std::max(maxField, std::hypot(sys.fields[i].x, sys.fields[i].y));
             order.push_back(i);
         }
@@ -902,7 +912,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
         QPolygonF line;
         for (const size_t i : order) {
             const auto& spot = d.spots[i];
-            const bool valid = !spot.traceFailed() && std::isfinite(spot.rms);
+            const bool valid = (!spot.traceFailed() || !warning.isEmpty()) && std::isfinite(spot.rms);
             p.setPen(QPen(colors[0], lineWidth));
             p.setBrush(colors[0]);
             if (!valid) {
@@ -914,10 +924,10 @@ void PlotWidget::paintEvent(QPaintEvent*) {
                 line << point;
                 p.drawEllipse(point, markerRadius+1, markerRadius+1);
             }
-            if (!valid || spot.samples.size() < spot.launched) {
+            if (!valid || spot.traceFailed() || spot.samples.size() < spot.launched) {
                 p.setPen(valid ? QColor("#735000") : QColor("#962719"));
                 p.drawText(point + QPointF(6, -6), QString("%1%2/%3")
-                           .arg(valid ? "" : "Ошибка · ").arg(spot.samples.size()).arg(spot.launched));
+                           .arg(valid ? (spot.traceFailed() ? "Недостоверно · " : "") : "Ошибка · ").arg(spot.samples.size()).arg(spot.launched));
             }
         }
         p.setPen(QPen(colors[0], lineWidth));

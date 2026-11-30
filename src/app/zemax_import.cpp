@@ -438,6 +438,7 @@ Project importZemax(const QByteArray& bytes, const Catalog& catalog) {
         warn("FLOA преобразована в фиксированный диаметр зрачка на первичной длине волны; это определение не пересчитывается автоматически после изменения схемы.");
     } else if (objectNA == 0) s.pupilDiameter*=pupilScale(s,p.catalog);
     s.afocalImageSpace = afocal;
+    s.experimentalZemaxAnalysis = true;
     const auto errors=s.validate(p.catalog);
     if(!errors.empty())fail(QString::fromStdString(errors.front()));
     p.mode=0;
@@ -448,4 +449,11 @@ Project importZemax(const QByteArray& bytes, const Catalog& catalog) {
         "DIAM is used for geometry; explicit apertures control clipping. "
         "Scalar Optical CAD tracing does not reproduce Zemax polarization or all analysis conventions.";
     return p;
+}
+
+QString zemaxAnalysisWarning(const QJsonObject& workspace) {
+    if (!workspace.value("zemaxImport").isObject() &&
+        !workspace.value("importNotes").toString().startsWith("Zemax ZMX:"))
+        return {};
+    return QStringLiteral("Тестовый расчёт Zemax · результаты могут быть неточными.");
 }
