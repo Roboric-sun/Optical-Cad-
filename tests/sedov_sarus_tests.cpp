@@ -90,7 +90,10 @@ int main(int argc,char** argv){
         const auto originResult=executeRequest({{"operation","analyze"},{"project",QJsonDocument::fromJson(serializeProject(origin)).object()}});
         near(originResult["image_z_mm"].toDouble(),46.7,1e-10,"JSON coordinates use the selected reporting origin");
         Project stopped;stopped.system=signedGaps;
-        const auto stoppedResult=executeRequest({{"operation","trace_rays"},{"project",QJsonDocument::fromJson(serializeProject(stopped)).object()},{"options",QJsonObject{{"respect_apertures",true},{"pupils",QJsonArray{QJsonArray{0,1}}}}}});
+        // Explicit QJsonValue avoids single-element QJsonArray copy/list ambiguity on Qt 6.8/MSVC.
+        QJsonArray stoppedPupils;
+        stoppedPupils.append(QJsonValue(QJsonArray{0.0,1.0}));
+        const auto stoppedResult=executeRequest({{"operation","trace_rays"},{"project",QJsonDocument::fromJson(serializeProject(stopped)).object()},{"options",QJsonObject{{"respect_apertures",true},{"pupils",stoppedPupils}}}});
         const auto stoppedRay=stoppedResult["rays"].toArray().at(0).toObject();
         check(!stoppedRay["complete"].toBool() && !stoppedRay.contains("image_mm"),"JSON stopped ray has no fictitious image point");
         Window w;w.show();QTest::qWait(150);readyResults(w);
