@@ -1315,6 +1315,7 @@ void Window::fitRibbon() {
     const int available=scroll->viewport()->width();
     for(auto it=groups.rbegin();it!=groups.rend() && ribbon_->layout()->minimumSize().width()>available;++it){(*it)->setCompact(true);ribbon_->layout()->invalidate();ribbon_->layout()->activate();}
     ribbon_->setMinimumWidth(0);
+    ribbon_->resize(std::max(available,ribbon_->minimumSizeHint().width()),ribbon_->height());
     ribbon_->updateGeometry();
 }
 

@@ -122,7 +122,9 @@ int main(int argc,char** argv){
         QMouseEvent move(QEvent::MouseMove,at+QPointF(40,20),at+QPointF(40,20),Qt::NoButton,Qt::MiddleButton,Qt::NoModifier);QApplication::sendEvent(&plot,&move);plot.grab();
         const auto shifted=plot.axisViews().front();near(shifted.xmax-shifted.xmin,axis.xmax-axis.xmin,1e-12,"Dragging preserves magnification");check(shifted.xmin!=axis.xmin,"Dragging actually pans layout");
         auto* scroll=w.findChild<QScrollArea*>("ribbonScroll");w.resize(1100,720);QTest::qWait(100);
-        check(scroll->horizontalScrollBarPolicy()==Qt::ScrollBarAlwaysOff && scroll->horizontalScrollBar()->maximum()==0,"Minimum-size ribbon fits without scrolling");
+        const auto ribbonDiagnostic=QString("Minimum-size ribbon fits without scrolling: viewport=%1 widget=%2 minimum=%3 scrollMaximum=%4")
+            .arg(scroll->viewport()->width()).arg(scroll->widget()->width()).arg(scroll->widget()->minimumSizeHint().width()).arg(scroll->horizontalScrollBar()->maximum());
+        check(scroll->horizontalScrollBarPolicy()==Qt::ScrollBarAlwaysOff && scroll->horizontalScrollBar()->maximum()==0,qPrintable(ribbonDiagnostic));
         for(int projection:{0,1}){AnalysisWindow independent(View::Layout);independent.refresh(w.project(),snapshot,1);auto* combo=independent.findChild<QComboBox*>("independentProjection");combo->setCurrentIndex(projection);check(independent.plot()->layoutProjection==projection,"Independent window owns its projection");}
         ShapeEditor ideal(Project{},0);ideal.findChild<QComboBox*>("surfaceInteraction")->setCurrentIndex(3);
         near(ideal.surface().idealFocalLength,100,1e-12,"Paraxial editor creates its displayed default focal length");

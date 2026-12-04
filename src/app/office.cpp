@@ -512,5 +512,16 @@ void RibbonGroup::setCompact(bool compact) {
         }
         compact_->setMenu(menu);
     }
-    body_->setVisible(!compact);compact_->setVisible(compact);updateGeometry();
+    const auto title=property("groupName").toString();
+    compact_->setStyleSheet("font-size:13px;font-weight:600");
+    compact_->setFixedWidth(76);
+    compact_->setToolTip(title);
+    compact_->setAccessibleName(title);
+    compact_->setText(compact_->fontMetrics().elidedText(title,Qt::ElideRight,54));
+    if(auto* caption=findChild<QLabel*>("groupCaption"))caption->setVisible(!compact);
+    body_->setVisible(!compact);
+    compact_->setVisible(compact);
+    setMaximumWidth(compact?82:QWIDGETSIZE_MAX);
+    if(layout()){layout()->invalidate();layout()->activate();}
+    updateGeometry();
 }
