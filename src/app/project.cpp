@@ -228,6 +228,8 @@ QByteArray serializeProject(const Project& p) {
                                     {"reflectivity", s.reflectivity},
                                     {"decenter", vector(s.decenter)},
                                     {"tilt", vector(s.tilt)}};
+        if (!s.enabled || s.poseOrder != CoordinateOrder::TranslateThenTilt || s.profile==SurfaceProfile::Biconic)
+            row["revision20"]=QJsonObject{{"enabled",s.enabled},{"poseOrder",int(s.poseOrder)},{"radiusX",s.radiusX},{"conicX",s.conicX}};
         if (extra) row["oddAsphere"] = numbers(s.oddAsphere);
         if (!s.clipSemiDiameter || s.clearRadius != 0 || s.coordinateOnly || s.idealFocalLength != 0 || s.obscurationOuter != 0) {
             row["traceOptions"] = QJsonObject{{"clipSemiDiameter", s.clipSemiDiameter},
@@ -310,6 +312,7 @@ QByteArray serializeProject(const Project& p) {
                 rule["wavelength"] = a.wavelength == SIZE_MAX ? -1. : double(a.wavelength);
                 rule["pupil"] = a.pupil;
             }
+            if(a.sourceParameter>=0)rule["sourceParameter"]=a.sourceParameter;
             solves.append(rule);
         }
         seq["solves"] = solves;
@@ -391,6 +394,10 @@ QByteArray serializeProject(const Project& p) {
         p.optimization->operands.end(), [](const MeritOperand& operand) {
             return int(operand.kind) >= int(MeritKind::AngularRMS);
         }))) root["version"] = 19;
+    const bool revision20=s.formalGeometry || s.objectSemiDiameter!=0 || s.imageSemiDiameter!=0 ||
+        std::any_of(s.surfaces.begin(),s.surfaces.end(),[](const auto& a){return !a.enabled || a.poseOrder!=CoordinateOrder::TranslateThenTilt || a.profile==SurfaceProfile::Biconic;}) ||
+        std::any_of(s.solves.begin(),s.solves.end(),[](const auto& a){return a.sourceParameter>=0;});
+    if(revision20){auto data=root["sequential"].toObject(); data["revision20"]=QJsonObject{{"formalGeometry",s.formalGeometry},{"objectSemiDiameter",s.objectSemiDiameter},{"imageSemiDiameter",s.imageSemiDiameter}}; root["sequential"]=data;root["version"]=20;}
     return QJsonDocument(root).toJson(QJsonDocument::Indented);
 }
 Project deserializeProject(const QByteArray& bytes, bool validate) {
@@ -401,7 +408,7 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
     auto root = doc.object();
     const auto version = root["version"];
     if (root["format"] != "optical-cad" || !version.isDouble() ||
-        version.toDouble() != version.toInt() || version.toInt() < 1 || version.toInt() > 19)
+        version.toDouble() != version.toInt() || version.toInt() < 1 || version.toInt() > 20)
         throw std::invalid_argument("Unsupported project format / version");
     Project p;
     p.mode = int(integer(root, "mode", 1));
@@ -477,6 +484,11 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
             p.workspace["zemaxImport"] = imported;
         }
     }
+    if(seq.contains("revision20")){
+        const auto extra=seq["revision20"].toObject();
+        if(version.toInt()<20 || !extra["formalGeometry"].isBool())throw std::invalid_argument("Sequence options require format 20");
+        s.formalGeometry=extra["formalGeometry"].toBool();s.objectSemiDiameter=number(extra,"objectSemiDiameter");s.imageSemiDiameter=number(extra,"imageSemiDiameter");
+    }
     if (seq.contains("inputStokes")) s.inputStokes = readStokes(seq["inputStokes"], version.toInt());
     if (seq.contains("rayAiming") || seq.contains("signedMirrorSpacing")) {
         if (version.toInt() < 14 || (seq.contains("signedMirrorSpacing") && !seq["signedMirrorSpacing"].isBool()))
@@ -507,6 +519,12 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
         auto j = val.toObject();
         Surface surf;
         surf.name = string(j, "name");
+        if(j.contains("revision20")){
+            const auto extra=j["revision20"].toObject();
+            if(version.toInt()<20 || !extra["enabled"].isBool())throw std::invalid_argument("Surface options require format 20");
+            surf.enabled=extra["enabled"].toBool();surf.poseOrder=CoordinateOrder(integer(extra,"poseOrder",1));
+            surf.radiusX=number(extra,"radiusX");surf.conicX=number(extra,"conicX");
+        }
         surf.kind = SurfaceKind(integer(j, "kind", 2));
         surf.radius = number(j, "radius");
         surf.thickness = number(j, "thickness");
@@ -542,7 +560,7 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
         }
         if(j.contains("shape")) {
             if(root["version"].toInt()<10 || !j["shape"].isObject())throw std::invalid_argument("Surface shape requires format 10");
-            const auto a=j["shape"].toObject();surf.profile=SurfaceProfile(integer(a,"profile",root["version"].toInt()>=13?4:3));surf.rotationRadius=number(a,"rotationRadius");
+            const auto a=j["shape"].toObject();surf.profile=SurfaceProfile(integer(a,"profile",root["version"].toInt()>=20?5:root["version"].toInt()>=13?4:3));surf.rotationRadius=number(a,"rotationRadius");
             if(a.contains("xySag")||surf.profile==SurfaceProfile::XYPolynomial){if(root["version"].toInt()<13||!a["xySag"].isArray()||a["xySag"].toArray().size()!=7)throw std::invalid_argument("XY sag requires format 13 and seven coefficients");const auto coefficients=a["xySag"].toArray();for(int i=0;i<7;++i){if(!coefficients[i].isDouble())throw std::invalid_argument("Invalid XY coefficient");surf.xySag[i]=coefficients[i].toDouble();}}
             surf.aperture.shape=ApertureShape(integer(a,"aperture",2));surf.aperture.halfX=number(a,"halfX");surf.aperture.halfY=number(a,"halfY");surf.aperture.obscuration=number(a,"obscuration");
         }
@@ -579,6 +597,7 @@ Project deserializeProject(const QByteArray& bytes, bool validate) {
                 number(j, "value"), number(j, "height"), integer(j, "first", 499),
                 integer(j, "last", 500)});
             auto& a = s.solves.back();
+            if(j.contains("sourceParameter")){if(version.toInt()<20)throw std::invalid_argument("Cross parameter pickup requires format 20");a.sourceParameter=integer(j,"sourceParameter",1);}
             if (a.kind == SolveKind::MarginalHeight) {
                 a.field = integer(j, "field", 49);
                 const double wave = number(j, "wavelength");
@@ -757,4 +776,10 @@ Project loadProject(const QString& path) {
     if (!file.open(QIODevice::ReadOnly) || file.size() > 32 * 1024 * 1024)
         throw std::runtime_error("Cannot read project (limit 32 MB)");
     return deserializeProject(file.readAll());
+}
+
+optics::Vec3 globalCoordinateOrigin(const Project& p) {
+    const int index=p.workspace["globalOriginSurface"].toInt(-1);
+    if(index<0 || index>=int(p.system.surfaces.size()))return {};
+    try{return optics::sequentialFrames(p.system,p.catalog).surfaces[index].position;}catch(const std::exception&){return {};}
 }

@@ -130,8 +130,8 @@ int main(int argc, char** argv) {
         check(readyResults(w)->error.isEmpty() && readyResults(w)->waveError.isEmpty(),
               "Demo analyses succeed");
         auto* rs = w.findChild<QScrollArea*>("ribbonScroll");
-        check(rs && rs->horizontalScrollBarPolicy()==Qt::ScrollBarAsNeeded,
-              "Sequential ribbon scrolls while keeping command text readable");
+        check(rs && rs->horizontalScrollBarPolicy()==Qt::ScrollBarAlwaysOff,
+              "Sequential ribbon uses compact groups without horizontal scrolling");
         auto* modes = w.findChild<QTabBar*>("modeTabs");
         check(modes->count() == 9 && modes->tabText(5) == "Библиотеки",
               "Reference ribbon context tabs");
@@ -267,7 +267,7 @@ int main(int argc, char** argv) {
         w.findChild<QTabBar*>("modeTabs")->setCurrentIndex(1);
         QTest::qWait(100);
         check(w.project().mode == 1, "Nonsequential mode switches");
-        check(rs->horizontalScrollBarPolicy()==Qt::ScrollBarAsNeeded,
+        check(rs->horizontalScrollBarPolicy()==Qt::ScrollBarAlwaysOff,
               "Nonsequential ribbon remains accessible without shrinking its text");
         check(w.findChild<QTableWidget*>("objectTable")->rowCount() == 2,
               "Object editor populated");

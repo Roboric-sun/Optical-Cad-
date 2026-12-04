@@ -19,8 +19,8 @@ QString solveDescription(const ParameterSolve& a) {
         return QString("Кривизна: %1 × (1/R поверхности %2) + %3 1/мм; плоскость = 0")
             .arg(a.scale).arg(a.reference + 1).arg(a.offset, 0, 'g', 12);
     if (a.kind == SolveKind::Pickup)
-        return QString("Связь: %1 × поверхность %2 + %3 мм")
-            .arg(a.scale).arg(a.reference + 1).arg(a.offset);
+        return QString("Связь: %1 × %4 поверхности %2 + %3 мм")
+            .arg(a.scale).arg(a.reference + 1).arg(a.offset).arg((a.sourceParameter<0?int(a.parameter):a.sourceParameter)==0?"радиус":"толщина");
     if (a.kind == SolveKind::EdgeThickness)
         return QString("Край %1 мм на высоте %2 мм").arg(a.value).arg(a.height);
     return QString("Длина %1 мм от поверхности %2 до %3")
@@ -59,6 +59,8 @@ SolveEditor::SolveEditor(const Project& project, size_t surface, SolveParameter 
     };
     auto* reference = new QComboBox;
     reference->setObjectName("solveReference");
+    auto* sourceParameter=new QComboBox;sourceParameter->setObjectName("solveSourceParameter");
+    sourceParameter->addItems({"Радиус, мм","Толщина, мм"});sourceParameter->setCurrentIndex(int(parameter));
     auto* first = new QComboBox;
     first->setObjectName("solveFirst");
     auto* last = new QComboBox;
@@ -88,6 +90,7 @@ SolveEditor::SolveEditor(const Project& project, size_t surface, SolveParameter 
         wave->addItem(QString("%1 · %2 мкм").arg(i + 1).arg(result_.wavelengths[i].um, 0, 'g', 10), int(i));
     auto* pupil = spin("solvePupil", 1, -1, 1);
     form->addRow("Поверхность-источник", reference);
+    form->addRow("Параметр-источник",sourceParameter);
     form->addRow("Множитель", scale);
     form->addRow("Смещение, мм", offset);
     form->addRow("Заданная толщина / длина, мм", value);
@@ -110,6 +113,7 @@ SolveEditor::SolveEditor(const Project& project, size_t surface, SolveParameter 
         if (a.surface == surface && a.parameter == parameter) {
             type->setCurrentIndex(type->findData(int(a.kind)));
             reference->setCurrentIndex(int(a.reference));
+            sourceParameter->setCurrentIndex(a.sourceParameter<0?int(a.parameter):a.sourceParameter);
             scale->setValue(a.scale); offset->setValue(a.offset);
             value->setValue(a.value); height->setValue(a.height);
             first->setCurrentIndex(int(a.first)); last->setCurrentIndex(int(a.last));
@@ -140,6 +144,7 @@ SolveEditor::SolveEditor(const Project& project, size_t surface, SolveParameter 
                            marginal ? widget == value || widget == field || widget == wave || widget == pupil : false;
             form->setRowVisible(widget, visible);
         }
+        form->setRowVisible(sourceParameter,kind==int(SolveKind::Pickup));
         message->clear();
         form->activate();
         resize(std::max(560, sizeHint().width()), sizeHint().height());
@@ -156,6 +161,7 @@ SolveEditor::SolveEditor(const Project& project, size_t surface, SolveParameter 
                 a.parameter = parameter; a.surface = surface;
                 a.kind = SolveKind(type->currentData().toInt());
                 a.reference = size_t(reference->currentIndex());
+                if(a.kind==SolveKind::Pickup && sourceParameter->currentIndex()!=int(parameter))a.sourceParameter=sourceParameter->currentIndex();
                 if (a.kind == SolveKind::EdgeThickness) a.reference = surface + 1;
                 if (a.kind == SolveKind::MarginalHeight) a.reference = surface + 1;
                 a.scale = scale->value(); a.offset = offset->value();

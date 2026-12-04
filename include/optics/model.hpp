@@ -74,7 +74,7 @@ struct CoordinateBreak {
     Vec3 shift, tilt;
     int reference=-1; // -1: global frame, otherwise an earlier nominal surface frame
 };
-enum class SurfaceProfile { Standard, CylinderX, CylinderY, Toroidal, XYPolynomial };
+enum class SurfaceProfile { Standard, CylinderX, CylinderY, Toroidal, XYPolynomial, Biconic };
 enum class ApertureShape { Circle, Ellipse, Rectangle };
 struct SurfaceAperture {
     ApertureShape shape=ApertureShape::Circle;
@@ -100,6 +100,9 @@ struct Surface {
     double idealFocalLength = 0; // thin paraxial lens in its local frame
     std::array<double,7> xySag{}; // x², xy, y², x³, x²y, xy², y³; flat-base Cartesian sag
     Coating coating{};
+    bool enabled = true; // disabled interaction; spacing and coordinates are retained
+    CoordinateOrder poseOrder = CoordinateOrder::TranslateThenTilt;
+    double radiusX = 0, conicX = 0; // biconic: radius/conic are the Y meridian
 };
 struct Field {
     double x = 0, y = 0, weight = 1;
@@ -128,6 +131,7 @@ struct ParameterSolve {
     size_t first = 0, last = 0; // sum [first,last); image endpoint (last=N) includes defocus
     size_t field = 0, wavelength = SIZE_MAX; // SIZE_MAX follows the primary wavelength
     double pupil = 1; // signed normalized meridional pupil coordinate, [-1,1]
+    int sourceParameter = -1; // -1: same as target, 0: radius, 1: thickness
 };
 enum class RayAiming { Legacy, Off, Paraxial, Real };
 struct SequentialSystem {
@@ -146,6 +150,8 @@ struct SequentialSystem {
     double apodizationFactor = 0;
     bool signedMirrorSpacing = false; // fixed-axis signed gaps in imported prescriptions
     std::optional<Vec3> inputStokes = std::nullopt;
+    bool formalGeometry = false; // signed mathematical prescription; results are nonphysical
+    double objectSemiDiameter = 0, imageSemiDiameter = 0; // 0: unlimited endpoint
     bool virtualImage = false; // extend the outgoing rays to a virtual image plane
     bool afocalImageSpace = false; // analyze exit directions instead of a finite image
     bool experimentalZemaxAnalysis = false; // derived from ZMX provenance on import and load
@@ -184,6 +190,7 @@ bool isSolved(const SequentialSystem&, SolveParameter, size_t surface);
 bool imageThicknessLinked(const SequentialSystem&);
 // Central connected clear apertures. Centered adjacent refracting surfaces are
 // trimmed at their first common edge; requested diameters remain unchanged.
+bool requiresFormalGeometry(const SequentialSystem&);
 std::vector<double> clearSemiDiameters(const SequentialSystem&);
 // Transactional: failure leaves every cached scalar and constraint unchanged.
 void applySolves(SequentialSystem&);
@@ -243,6 +250,8 @@ enum class ApertureType { EntranceDiameter, FNumber, ObjectNA, ImageNA };
 // ray slopes are propagated with the primary-wave reduced-angle ABCD matrix.
 double apertureDiameter(const SequentialSystem&, const Catalog&, ApertureType, double value);
 double autofocus(SequentialSystem&, const Catalog&);
+// 0: spot RMS, 1: paraxial, 2: wavefront RMS.
+double focusByCriterion(SequentialSystem&,const Catalog&,int criterion,bool allFields=false);
 // Weighted polychromatic geometric RMS, separate centroid for each field.
 double autofocusAllFields(SequentialSystem&, const Catalog&, int pupilGrid = 17);
 struct SpotSample {

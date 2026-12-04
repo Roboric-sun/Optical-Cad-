@@ -47,7 +47,7 @@ size_t apertureEdgeChecks() {
     check(dr[0]<2 && dr[0]>1.99 && std::isfinite(sag(domain.surfaces[0],0,dr[0])),"Sphere continuations are bounded by their real sag domain");
     check(domain.validate(cat).empty(),"Oversized display extent is trimmed without suppressing the sphere");
     auto invalid=s;invalid.surfaces[0].thickness=-1;
-    check(!invalid.validate(cat).empty(),"Negative axial spacing remains an actual error");
+    check(invalid.validate(cat).empty() && requiresFormalGeometry(invalid),"Signed axial spacing is retained and marked as formal geometry");
     invalid.surfaces[0].thickness=0;
     check(!invalid.validate(cat).empty(),"No central optical volume is not silently accepted");
     auto tilted=s;tilted.surfaces[1].tilt.y=1;

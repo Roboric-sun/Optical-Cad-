@@ -132,7 +132,7 @@ OptimizationPlan defaultOptimization(const SequentialSystem& s, const Catalog& c
     OptimizationPlan p;
     for (size_t i = 0; i < s.surfaces.size(); ++i) {
         double r = s.surfaces[i].radius;
-        if (r == 0 || s.surfaces[i].kind != SurfaceKind::Refract || isSolved(s, SolveParameter::Radius, i))
+        if (!s.surfaces[i].enabled || r == 0 || s.surfaces[i].kind != SurfaceKind::Refract || isSolved(s, SolveParameter::Radius, i))
             continue;
         p.variables.push_back({VariableParameter::Radius, i, std::min(.7 * r, 1.3 * r),
                                std::max(.7 * r, 1.3 * r), std::abs(r) * .05});
@@ -143,7 +143,7 @@ OptimizationPlan defaultOptimization(const SequentialSystem& s, const Catalog& c
         for (size_t i = 0; i + 1 < s.surfaces.size() && p.variables.size() < 64; ++i) {
             const auto& surface = s.surfaces[i];
             const double gap = surface.thickness;
-            if (surface.coordinateOnly || gap <= 0 || isSolved(s, SolveParameter::Thickness, i)) continue;
+            if (!surface.enabled || surface.coordinateOnly || gap <= 0 || isSolved(s, SolveParameter::Thickness, i)) continue;
             p.variables.push_back({VariableParameter::Thickness, i, .8 * gap, 1.2 * gap, .02 * gap});
         }
         p.operands.push_back({MeritKind::AngularRMS, -1, 0, 1, 1});

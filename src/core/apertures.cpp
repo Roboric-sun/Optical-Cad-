@@ -2,6 +2,17 @@
 #include <algorithm>
 
 namespace optics {
+bool requiresFormalGeometry(const SequentialSystem& s) {
+    if(s.formalGeometry)return true;
+    if(s.signedMirrorSpacing || hasCoordinates(s))return false;
+    bool reflected=false;
+    for(size_t i=0;i<s.surfaces.size();++i){const auto& a=s.surfaces[i];
+        if(a.enabled && a.kind==SurfaceKind::Mirror)reflected=!reflected;
+        if(a.thickness<0 && !reflected && !(i+1==s.surfaces.size() && s.virtualImage))return true;
+    }
+    return false;
+}
+
 std::vector<double> clearSemiDiameters(const SequentialSystem& s) {
     std::vector<double> radius;
     for (const auto& surface : s.surfaces) {
@@ -12,12 +23,12 @@ std::vector<double> clearSemiDiameters(const SequentialSystem& s) {
         }
         radius.push_back(r);
     }
-    if(hasCoordinates(s)||usesAdvancedSurfaces(s))return radius;
+    if(s.formalGeometry || hasCoordinates(s)||usesAdvancedSurfaces(s))return radius;
     // Each edge clips both adjoining surfaces, so later edges cannot reopen
     // an outer annulus disconnected from the axial optical volume.
     for (size_t i = 0; i + 1 < s.surfaces.size(); ++i) {
         const auto& a = s.surfaces[i]; const auto& b = s.surfaces[i + 1];
-        if (!a.clipSemiDiameter || !b.clipSemiDiameter ||
+        if (!a.enabled || !b.enabled || !a.clipSemiDiameter || !b.clipSemiDiameter ||
             a.kind != SurfaceKind::Refract || b.kind != SurfaceKind::Refract ||
             a.decenter.norm2() != 0 || b.decenter.norm2() != 0 ||
             a.tilt.norm2() != 0 || b.tilt.norm2() != 0 ||
@@ -56,7 +67,7 @@ std::vector<double> clearSemiDiameters(const SequentialSystem& s) {
     for (size_t i = 0; i + 2 < s.surfaces.size(); ++i) {
         const auto& a = s.surfaces[i];
         const auto centered=[](const Surface& face) {
-            return face.kind!=SurfaceKind::Mirror && face.decenter.norm2()==0 && face.tilt.norm2()==0;
+            return face.enabled && face.kind!=SurfaceKind::Mirror && face.decenter.norm2()==0 && face.tilt.norm2()==0;
         };
         if (!a.clipSemiDiameter || a.kind!=SurfaceKind::Refract || !centered(a) || !centered(s.surfaces[i+1])) continue;
         double inner = radius[i + 1];

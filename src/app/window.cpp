@@ -15,6 +15,9 @@
 #include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
+#include <QMimeData>
+#include <QKeyEvent>
 #include <QCloseEvent>
 #include <QCheckBox>
 #include <QComboBox>
@@ -68,7 +71,7 @@ static QString str(const std::string& v) {
 static QString num(double v) {
     return QString::number(v, 'g', 10);
 }
-static const QStringList surfaceKinds = {"Стандартная", "Зеркальная", "Диафрагма"};
+static const QStringList surfaceKinds = {"Standard — стандартная", "Зеркальная", "Диафрагма", "Paraxial — идеальная линза", "Biconic — биконическая", "Polynomial — XY полином", "Coordinate break — разрыв координат"};
 static const QStringList objectKinds = {"Линза",   "Зеркало",  "Сфера", "Тело",
                                         "Цилиндр", "Детектор", "Призма"};
 static const QStringList interactions = {"Преломление", "Поглощение", "Отражение", "Рассеяние"};
@@ -182,6 +185,11 @@ Window::Window(QWidget* parent)
     action(analysisMenu,"Первый порядок 4×4…",{},[this]{firstOrderReport();})->setObjectName("firstOrderAction");
     action(edit,"Конфигурации системы…",{},[this]{designStudies();})->setObjectName("configurationsAction");
     action(edit,"Допуски и Monte Carlo…",{},[this]{designStudies(true);})->setObjectName("tolerancesAction");
+    action(edit,"Подобрать полудиаметры по STOP…",{},[this]{autoApertures();})->setObjectName("autoAperturesAction");
+    action(edit,"Начало глобальных координат — выбранная поверхность",{},[this]{if(project_.mode || selected_<0)return;checkpoint();project_.workspace["globalOriginSurface"]=selected_;changed();})->setObjectName("globalOriginAction");
+    action(edit,"Сбросить начало глобальных координат",{},[this]{checkpoint();project_.workspace.remove("globalOriginSurface");changed();});
+    auto* formal=action(edit,"Формальная геометрия (недостоверный результат)",{},[this]{checkpoint();project_.system.formalGeometry=!project_.system.formalGeometry;changed();});
+    formal->setObjectName("formalGeometryAction");formal->setCheckable(true);
     action(edit,"Профиль и апертура поверхности…",{},[this]{surfaceShape();})->setObjectName("shapeAction");
     action(edit, "Тонкоплёночное покрытие…", {}, [this] { editCoating(); });
     action(edit, "Поляризация входного света…", {}, [this] { editPolarization(); });
@@ -480,10 +488,6 @@ Window::Window(QWidget* parent)
         else
             parameters();
     });
-    navTool("up", "Переместить поверхность вверх", [this] {
-        if (!project_.mode)
-            moveSurface(-1);
-    });
     navTool("add", "Развернуть дерево", [this] { tree_->expandAll(); });
     navTool("remove", "Свернуть дерево", [this] { tree_->collapseAll(); });
     navTool("split", "Колонки состояния", [this] {
@@ -558,6 +562,7 @@ Window::Window(QWidget* parent)
     objects_ = new QTableWidget;
     sources_ = new QTableWidget;
     surfaces_->setObjectName("surfaceTable");
+    surfaces_->installEventFilter(this);
     objects_->setObjectName("objectTable");
     sources_->setObjectName("sourceTable");
     editorDock_->setWidget(editors_);
@@ -615,10 +620,11 @@ Window::Window(QWidget* parent)
     configureTable(sources_, {"№", "Имя", "Форма", "Распределение", "X, мм", "Y, мм", "Z, мм",
                               "Rx, °", "Ry, °", "Rz, °", "Ширина, мм", "Высота, мм", "Конус, °",
                               "Мощность, Вт", "λ, мкм"});
+    surfaces_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     surfaces_->horizontalHeader()->moveSection(2, 1);
     surfaces_->horizontalHeader()->moveSection(surfaces_->horizontalHeader()->visualIndex(14), 6);
     surfaces_->horizontalHeader()->moveSection(surfaces_->horizontalHeader()->visualIndex(15), 7);
-    surfaces_->horizontalHeader()->moveSection(surfaces_->horizontalHeader()->visualIndex(11), 10);
+    // Translation columns precede rotation columns, matching the default operation order.
     surfaces_->horizontalHeaderItem(14)->setText("Покрытие T");
     surfaces_->horizontalHeaderItem(15)->setText("Покрытие R");
     surfaces_->setColumnWidth(0, 38);
@@ -642,7 +648,8 @@ Window::Window(QWidget* parent)
         const auto* item = surfaces_->itemAt(point);
         if (item && item->row() > 0 && item->row() <= int(project_.system.surfaces.size())) {
             const int row = item->row() - 1;
-            for (int column : {3, 4}) {
+            for (int column : {item->column()}) {
+                if(column!=3 && column!=4)continue;
                 auto* action = menu.addAction(column == 3 ? "Связь радиуса…" : "Расчёт толщины…");
                 connect(action, &QAction::triggered, this, [this, row, column] {
                     selectRow(row);
@@ -651,6 +658,12 @@ Window::Window(QWidget* parent)
             }
             menu.addSeparator();
         }
+        menu.addAction("Копировать строки\tCtrl+C",this,&Window::copySurfaces);
+        menu.addAction("Вставить строки\tCtrl+V",this,&Window::pasteSurfaces);
+        menu.addAction("Удалить строки\tDelete",this,&Window::removeSurfaces);
+        menu.addAction("Вверх\tCtrl+↑",this,[this]{moveSurface(-1);});
+        menu.addAction("Вниз\tCtrl+↓",this,[this]{moveSurface(1);});
+        menu.addAction("Тип, профиль и апертура…",this,&Window::surfaceShape);
         auto* advanced = menu.addAction("Расширенные параметры поверхностей");
         advanced->setCheckable(true);
         advanced->setChecked(advancedSurfaces_);
@@ -694,6 +707,12 @@ Window::Window(QWidget* parent)
     status_ = new QLabel;
     status_->setStyleSheet("color:white");
     statusBar()->addWidget(status_, 1);
+    auto* cursorCoordinates=new QLabel;cursorCoordinates->setObjectName("mainCursorCoordinates");
+    statusBar()->addPermanentWidget(cursorCoordinates);
+    for(auto* plot:findChildren<PlotWidget*>())connect(plot,&PlotWidget::cursorPosition,cursorCoordinates,&QLabel::setText);
+    auto* messages=new QDockWidget("Сообщения",this);messages->setObjectName("messagesDock");
+    auto* messageText=new QPlainTextEdit;messageText->setReadOnly(true);messageText->setObjectName("dataMessages");messages->setWidget(messageText);
+    addDockWidget(Qt::BottomDockWidgetArea,messages);splitDockWidget(editorDock_,messages,Qt::Vertical);messages->setMaximumHeight(150);messages->hide();viewMenu->addAction(messages->toggleViewAction());
     progress_ = new QProgressBar;
     progress_->setMaximumWidth(190);
     progress_->hide();
@@ -724,6 +743,8 @@ Window::Window(QWidget* parent)
         results_ = std::move(completed);
         status_->setText(results_->summary);
         status_->setToolTip(results_->geometryWarning);
+        if(auto* messages=findChild<QPlainTextEdit*>("dataMessages")){messages->setPlainText(results_->geometryWarning);
+            if(!results_->geometryWarning.isEmpty())findChild<QDockWidget*>("messagesDock")->show();else findChild<QDockWidget*>("messagesDock")->hide();}
         updatePlots();
     });
     connect(&watcher_, &QFutureWatcher<SceneTrace>::finished, this, [this] {
@@ -796,6 +817,7 @@ void Window::checkpoint() {
     redo_.clear();
 }
 void Window::changed(bool rebuild) {
+    if(auto* formal=findChild<QAction*>("formalGeometryAction"))formal->setChecked(project_.system.formalGeometry);
     analysisCancel_->store(true);
     try { applySolves(project_.system, project_.catalog); }
     catch (const std::exception&) { /* recalculate reports an invalid constraint without stale analyses */ }
@@ -837,6 +859,7 @@ void Window::setProject(Project p) {
         delete w;
     }
     project_ = std::move(p);
+    if(auto* formal=findChild<QAction*>("formalGeometryAction"))formal->setChecked(project_.system.formalGeometry);
     advancedSurfaces_ = project_.workspace["advancedSurfaceColumns"].toBool(false);
     undo_.clear();
     redo_.clear();
@@ -1128,8 +1151,8 @@ void Window::buildRibbon() {
             },
             "stopButton");
         col = g->column();
-        g->small(col, "up", "Вверх", [this] { moveSurface(-1); });
-        g->small(col, "down", "Вниз", [this] { moveSurface(1); });
+        g->small(col, "copy", "Копировать строки", [this] { copySurfaces(); },"copySurfacesButton");
+        g->small(col, "paste", "Вставить строки", [this] { pasteSurfaces(); },"pasteSurfacesButton");
         g->small(col, "tilt", "Наклон", [this] { properties(11); });
         g = group("Элементы");
         g->large("lens", "Линза", [this] { addLens(); }, "addLensButton");
@@ -1270,17 +1293,28 @@ void Window::fitRibbon() {
     auto* scroll = findChild<QScrollArea*>("ribbonScroll");
     if (!scroll || !ribbon_->layout())
         return;
-    // Keep commands readable. The ribbon already lives in a horizontal scroll area.
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    // Collapse command groups into menus while retaining readable labels.
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    QList<RibbonGroup*> groups;for(auto* child:ribbon_->findChildren<QWidget*>(QString(),Qt::FindDirectChildrenOnly))if(auto* group=dynamic_cast<RibbonGroup*>(child))groups.push_back(group);
+    for(auto* group:groups)group->setCompact(false);
     for (auto* button : ribbon_->findChildren<QToolButton*>()) {
         if (!button->property("ribbonCommand").toBool()) continue;
         button->setStyleSheet("font-size:13px;font-weight:600");
+        if(button->objectName()=="autofocusButton" && !button->menu()){
+            auto* choices=new QMenu(button);
+            const QStringList labels={"Минимум RMS пятна","Параксиальный фокус","Минимум RMS волновой аберрации"};
+            for(int i=0;i<labels.size();++i){auto* a=choices->addAction(labels[i]);a->setCheckable(true);a->setChecked(project_.workspace.value("focusCriterion").toInt()==i);
+                connect(a,&QAction::triggered,this,[this,i,choices]{checkpoint();project_.workspace["focusCriterion"]=i;dirty_=true;for(int j=0;j<choices->actions().size();++j)choices->actions()[j]->setChecked(j==i);autofocus();});}
+            button->setMenu(choices);button->setPopupMode(QToolButton::MenuButtonPopup);
+        }
         const int size = button->property("largeCommand").toBool() ? 32 : 18;
         button->setIconSize({size,size}); button->updateGeometry();
     }
     for (auto* layout : ribbon_->findChildren<QLayout*>()) layout->invalidate();
     ribbon_->layout()->activate();
-    ribbon_->setMinimumWidth(ribbon_->layout()->minimumSize().width());
+    const int available=scroll->viewport()->width();
+    for(auto it=groups.rbegin();it!=groups.rend() && ribbon_->layout()->minimumSize().width()>available;++it){(*it)->setCompact(true);ribbon_->layout()->invalidate();ribbon_->layout()->activate();}
+    ribbon_->setMinimumWidth(0);
     ribbon_->updateGeometry();
 }
 
@@ -1775,7 +1809,7 @@ void Window::rebuildEditors() {
     auto& s = project_.system;
     surfaces_->horizontalHeaderItem(2)->setText("Тип поверхности");
     surfaces_->horizontalHeaderItem(14)->setText(advancedSurfaces_ ? "Покрытие T" : "Покрытие");
-    surfaces_->horizontalHeaderItem(11)->setText(advancedSurfaces_ ? "Rx, °" : "Наклон");
+    surfaces_->horizontalHeaderItem(11)->setText(advancedSurfaces_ ? "Rx, °" : "Перенос / наклон");
     for (int c : {8, 9, 10, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35})
         surfaces_->setColumnHidden(c, !advancedSurfaces_);
     surfaces_->setRowCount(s.surfaces.size() + 2);
@@ -1793,22 +1827,34 @@ void Window::rebuildEditors() {
     set(surfaces_, imageRow, 2, "Изображение", false);
     set(surfaces_, imageRow, 3, "∞", false);
     set(surfaces_, imageRow, 5, str(s.surfaces.back().material), false);
+    set(surfaces_,0,6,num(s.objectSemiDiameter));set(surfaces_,imageRow,6,num(s.imageSemiDiameter));
+    surfaces_->item(0,6)->setToolTip("Световой полудиаметр конечного объекта, мм; 0 — без ограничения. При объекте на бесконечности — справочное значение.");
+    surfaces_->item(imageRow,6)->setToolTip("Световой полудиаметр изображения, мм; 0 — без ограничения");
     for (int r = 0; r < int(s.surfaces.size()); ++r) {
         auto& v = s.surfaces[r];
         set(surfaces_, r + 1, 0, QString::number(r + 1) + (size_t(r) == s.stop ? " ●" : ""), false);
         set(surfaces_, r + 1, 1, str(v.name));
-        combo(surfaces_, r + 1, 2, surfaceKinds, int(v.kind), [this, r](int i) {
-            checkpoint();
-            project_.system.surfaces[r].kind = SurfaceKind(i);
-            changed();
+        surfaces_->item(r+1,1)->setToolTip(v.enabled?"В расчёте":"ИСКЛЮЧЕНА из расчёта; промежуток и координаты сохранены");
+        if(!v.enabled)surfaces_->item(r+1,1)->setForeground(QColor("#999999"));
+        const int chosenType=v.coordinateOnly?6:v.idealFocalLength!=0?3:v.profile==SurfaceProfile::Biconic?4:v.profile==SurfaceProfile::XYPolynomial?5:int(v.kind);
+        combo(surfaces_, r + 1, 2, surfaceKinds, chosenType, [this, r](int i) {
+            if(i==6 && size_t(r)==project_.system.stop){rebuildEditors();status_->setText("Сначала назначьте STOP другой поверхности: разрыв координат не является апертурой");return;}
+            auto candidate=project_;auto& face=candidate.system.surfaces[r];
+            face.coordinateOnly=i==6;face.idealFocalLength=i==3?100:0;
+            face.kind=i==1?SurfaceKind::Mirror:i==2 || i==6?SurfaceKind::Stop:SurfaceKind::Refract;
+            if(i==4){face.profile=SurfaceProfile::Biconic;face.radiusX=face.radius;face.conicX=face.conic;face.rotationRadius=0;face.asphere={};face.oddAsphere={};face.xySag={};}
+            else if(i!=1){face.profile=i==5?SurfaceProfile::XYPolynomial:SurfaceProfile::Standard;face.radiusX=face.conicX=face.rotationRadius=0;face.xySag={};}
+            if(i==2 || i==3 || i==5 || i==6){face.radius=face.conic=0;face.asphere={};face.oddAsphere={};face.coating={};face.material="AIR";}
+            if(i==6 && face.coordinates.mode==CoordinateMode::None)face.coordinates.mode=CoordinateMode::Relative;
+            checkpoint();project_=std::move(candidate);changed();
         });
         auto* kindBox = qobject_cast<QComboBox*>(surfaces_->cellWidget(r + 1, 2));
         const bool asphere = std::any_of(v.asphere.begin(), v.asphere.end(), [](double value) { return value != 0; });
         if (kindBox && (v.coordinateOnly || v.idealFocalLength != 0 || asphere || v.profile != SurfaceProfile::Standard)) {
             const QString type = v.coordinateOnly ? "Разрыв координат" : v.idealFocalLength != 0 ? "Идеальная линза"
                 : asphere ? "Чётная асфера" : v.profile == SurfaceProfile::Toroidal ? "Тороидальная"
-                : v.profile == SurfaceProfile::XYPolynomial ? "XY полином" : "Цилиндрическая";
-            kindBox->setItemText(int(v.kind), type);
+                : v.profile == SurfaceProfile::XYPolynomial ? "XY полином" : v.profile==SurfaceProfile::Biconic?"Биконическая":"Цилиндрическая";
+            kindBox->setItemText(chosenType, type);
             kindBox->setToolTip("Параметры — двойной щелчок по полудиаметру или команда «Профиль и апертура…»");
         }
         set(surfaces_, r + 1, 3, v.radius == 0 ? "∞" : num(v.radius));
@@ -1826,6 +1872,10 @@ void Window::rebuildEditors() {
             project_.system.surfaces[r].material = m;
             changed();
         });
+        if(v.kind==SurfaceKind::Stop || v.coordinateOnly || v.idealFocalLength!=0){
+            if(auto* material=qobject_cast<QComboBox*>(surfaces_->cellWidget(r+1,5))){material->setEnabled(false);material->setToolTip("Среда сохраняется с предыдущей поверхности; этот тип её не изменяет");}
+            if(auto* radius=surfaces_->item(r+1,3)){radius->setFlags(radius->flags() & ~Qt::ItemIsEditable);radius->setToolTip("Радиус не применяется к плоской диафрагме, paraxial и разрыву координат");}
+        }
         const double values[] = {v.semiDiameter, v.conic,        v.decenter.x, v.decenter.y,
                                  v.decenter.z,   v.tilt.x,       v.tilt.y,     v.tilt.z,
                                  v.transmission, v.reflectivity, v.asphere[0], v.asphere[1],
@@ -1848,7 +1898,7 @@ void Window::rebuildEditors() {
                                num(v.decenter.x), num(v.decenter.y), num(v.decenter.z)),
                 false);
             surfaces_->item(r + 1, 14)->setToolTip("Двойной щелчок — коэффициенты T/R");
-            surfaces_->item(r + 1, 11)->setToolTip("Двойной щелчок — наклон и децентрировка");
+            surfaces_->item(r + 1, 11)->setToolTip(QString("Порядок: %1. Двойной щелчок — значения; порядок операций — в настройках профиля и апертуры.").arg(v.poseOrder==CoordinateOrder::TranslateThenTilt?"Перенос → Наклон":"Наклон → Перенос"));
         }
         if (size_t(r) == s.stop)
             for (int c = 0; c < 20; ++c)
@@ -1962,6 +2012,8 @@ void Window::rebuildTree() {
     if (!project_.mode) {
         auto& s = project_.system;
         auto* params = node(root, "Параметры системы");
+        const auto origin=globalCoordinateOrigin(project_);
+        node(params,"Начало глобальных координат",vector(origin,"мм (исходная система)")+"; оси без поворота");
         params->setData(0, Qt::UserRole + 1, "parameters");
         node(params, usesPhysicalStop(s)?"Диаметр STOP":"Апертура", num(s.pupilDiameter) + " мм", "aperture");
         node(params, "Поля зрения", QString::number(s.fields.size()) + " поля", "field");
@@ -2003,7 +2055,7 @@ void Window::rebuildTree() {
             }
         }
         QString imagePosition;
-        try { imagePosition = hasCoordinates(s)?vector(sequentialFrames(s,project_.catalog).image.position,"мм (мир)"):"Z " + num(s.imageZ(project_.catalog)) + " мм"; }
+        try { imagePosition = hasCoordinates(s)?vector(sequentialFrames(s,project_.catalog).image.position-globalCoordinateOrigin(project_),"мм (мир)"):"Z " + num(s.imageZ(project_.catalog)-globalCoordinateOrigin(project_).z) + " мм"; }
         catch (const std::exception&) { imagePosition = "Ошибка связи параметров"; }
         node(surfaces, QString::number(s.surfaces.size() + 1) + " Изображение", imagePosition, "image");
         auto* rays = node(root, "Лучи", QString::number(s.fields.size()) + " пучка");
@@ -2113,7 +2165,7 @@ void Window::selectRow(int r) {
     selected_ = r;
     building_ = true;
     auto* t = project_.mode ? objects_ : surfaces_;
-    if (r >= 0 && r < t->rowCount())
+    if (r >= 0 && r < t->rowCount() && t->currentRow()!=(project_.mode?r:r+1))
         t->selectRow(project_.mode ? r : r + 1);
     QTreeWidgetItemIterator it(tree_);
     while (*it) {
@@ -2136,6 +2188,7 @@ void Window::addView(View v) {
             return;
         }
     auto* plot = new PlotWidget(v);
+    if(auto* coordinates=findChild<QLabel*>("mainCursorCoordinates"))connect(plot,&PlotWidget::cursorPosition,coordinates,&QLabel::setText);
     plot->select = [this](int i) { selectRow(i); };
     plot->setData(results_);
     int i = views_->addTab(plot, viewName(v));
@@ -2152,7 +2205,7 @@ void Window::addView(View v) {
     connect(plot,&PlotWidget::viewChanged,this,[this,plot](double value){
         if(views_->currentWidget()==plot) {QSignalBlocker block(scaleBox_);scaleBox_->setValue(value);}
     });
-    plot->setToolTip("Колесо над графиком — обе оси; над горизонтальной/вертикальной осью — только эта ось. Сброс — стандартный масштаб.");
+    plot->setToolTip("Перетаскивание правой или средней кнопкой — сдвиг без изменения масштаба. Колесо над графиком — обе оси; над горизонтальной/вертикальной осью — только эта ось. Сброс — стандартный масштаб.");
     plot->officePresentation = true;
     views_->setCurrentIndex(i);
     if (uiReady_) rebuildTree();
@@ -2235,6 +2288,11 @@ void Window::recalculate() {
 }
 void Window::editSurface(int r, int c) {
     const int tableRow = r;
+    if(!building_ && c==6 && (r==0 || r==int(project_.system.surfaces.size()+1))) {
+        bool ok=false;const double value=uiNumber(surfaces_->item(r,c)->text(),&ok);
+        if(!ok || value<0){rebuildEditors();return;}checkpoint();
+        (r==0?project_.system.objectSemiDiameter:project_.system.imageSemiDiameter)=value;changed(false);return;
+    }
     --r;
     if (building_ || r < 0 || r >= int(project_.system.surfaces.size()) || c == 0 || c == 2 ||
         c == 5)
@@ -2610,14 +2668,18 @@ void Window::addSource(SourceShape shape) {
 void Window::autofocus(bool allFields) {
     try {
         auto candidate = project_.system;
-        if(allFields)optics::autofocusAllFields(candidate,project_.catalog,candidate.pupilGrid);
-        else optics::autofocus(candidate, project_.catalog);
+        const int criterion=project_.workspace.value("focusCriterion").toInt();
+        optics::focusByCriterion(candidate,project_.catalog,criterion,allFields);
         checkpoint();
         project_.system = candidate;
+        const QStringList labels={"Минимум RMS пятна","Параксиальный фокус","Минимум RMS волновой аберрации"};
+        project_.workspace["lastFocus"]=QString("Последний автофокус: %1 · %2 · промежуток %3 мм").arg(labels.value(criterion),allFields?"все поля и волны":"первое поле, первичная волна").arg(candidate.surfaces.back().thickness,0,'g',12);
         changed();
         recalculate();
     } catch (const std::exception& e) {
-        error(e);
+        status_->setText(QString::fromUtf8(e.what()));
+        if(auto* messages=findChild<QPlainTextEdit*>("dataMessages"))messages->appendPlainText(QString::fromUtf8(e.what()));
+        findChild<QDockWidget*>("messagesDock")->show();
     }
 }
 void Window::surfaceShape() {
@@ -3132,6 +3194,7 @@ void Window::exportDetectorStatistics() {
     if (!path.endsWith(".csv", Qt::CaseInsensitive)) path += ".csv";
     auto csv = detectorStatisticsCSV(results_->scene->detectors.at(index), results_->detectorStats[index],
                                      results_->scene->launchedPower, results_->scene->cancelled);
+    if(results_ && requiresFormalGeometry(results_->project.system))csv.prepend("# FORMAL SOLUTION: physically unreliable geometry\n");
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(csv) != csv.size() || !file.commit()) {
         std::runtime_error e("Не удалось сохранить сводку детектора");
@@ -3271,7 +3334,7 @@ void Window::exportCSV() {
                              d.project.system.wavelengths[d.project.system.primary].um, 0, r / 5.),
                     !d.project.system.afocalImageSpace);
                 for (size_t i = 0; i < t.points.size(); ++i) {
-                    auto p = t.points[i];
+                    auto p = t.points[i]-globalCoordinateOrigin(d.project);
                     line(QString("%1,%2,%3,%4,%5,%6")
                              .arg(f + 1)
                              .arg(r + 5)
@@ -3296,6 +3359,7 @@ void Window::exportCSV() {
                      .arg(p.image.y * scale, 0, 'g', 14)
                      .arg(p.power, 0, 'g', 14));
     }
+    if(results_ && requiresFormalGeometry(results_->project.system))csv.prepend("# FORMAL SOLUTION: physically unreliable geometry\n");
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(csv) != csv.size() || !file.commit())
         QMessageBox::warning(this, "Выгрузка", "Не удалось записать CSV");
@@ -3595,7 +3659,7 @@ void Window::rayReport() {
                   !s.afocalImageSpace);
         QString text = "ТОЧКИ ТРАЕКТОРИИ В ММ\n\nУзел\tX\tY\tZ\n";
         for (size_t i = 0; i < t.points.size(); ++i) {
-            auto v = t.points[i];
+            auto v = t.points[i]-globalCoordinateOrigin(project_);
             text += QString("%1\t%2\t%3\t%4\n")
                         .arg(i)
                         .arg(v.x, 0, 'g', 12)
@@ -3622,6 +3686,7 @@ void Window::rayReport() {
         }
         if (t.bulkAbsorbedPower > 0)
             text += "Поглощено внутри материалов: " + num(t.bulkAbsorbedPower) + "\n";
+        if(s.formalGeometry)text.prepend("ФОРМАЛЬНОЕ РЕШЕНИЕ — физически недостоверная геометрия\n");
         reportDialog(this, "Одиночный луч", text);
     } catch (const std::exception& e) {
         error(e);
@@ -3693,4 +3758,110 @@ void Window::prescription() {
     for (auto f : s.fields)
         text += num(f.x) + ", " + num(f.y) + " (" + num(f.weight) + ")\n";
     reportDialog(this, "Описание системы", text);
+}
+
+bool Window::eventFilter(QObject* object,QEvent* event) {
+    if(object==surfaces_ && event->type()==QEvent::KeyPress && !project_.mode){
+        auto* key=static_cast<QKeyEvent*>(event);
+        if(key->matches(QKeySequence::Copy)){copySurfaces();return true;}
+        if(key->matches(QKeySequence::Paste)){pasteSurfaces();return true;}
+        if(key->key()==Qt::Key_Delete || key->key()==Qt::Key_Backspace){removeSurfaces();return true;}
+        if(key->modifiers() & Qt::ControlModifier){
+            if(key->key()==Qt::Key_Up){moveSurface(-1);return true;}
+            if(key->key()==Qt::Key_Down){moveSurface(1);return true;}
+        }
+    }
+    return QMainWindow::eventFilter(object,event);
+}
+void Window::copySurfaces() {
+    if(project_.mode)return;
+    QSet<int> indices;for(auto* item:surfaces_->selectedItems())if(item->row()>0 && item->row()<=int(project_.system.surfaces.size()))indices.insert(item->row()-1);
+    if(indices.empty() && surfaces_->currentRow()>0 && surfaces_->currentRow()<=int(project_.system.surfaces.size()))indices.insert(surfaces_->currentRow()-1);
+    auto sorted=indices.values();std::sort(sorted.begin(),sorted.end());if(sorted.empty())return;
+    QJsonArray rows;for(int i:sorted)rows.append(i);
+    auto* mime=new QMimeData;
+    mime->setData("application/x-opticalcad-surfaces",QJsonDocument(QJsonObject{{"project",QJsonDocument::fromJson(serializeProject(project_)).object()},{"rows",rows}}).toJson());
+    mime->setText(QString("Optical CAD: %1 поверхностей").arg(rows.size()));QApplication::clipboard()->setMimeData(mime);
+    status_->setText(QString("Скопировано строк: %1").arg(rows.size()));
+}
+void Window::pasteSurfaces() {
+    if(project_.mode)return;
+    try {
+        const auto* mime=QApplication::clipboard()->mimeData();if(!mime->hasFormat("application/x-opticalcad-surfaces"))return;
+        const auto data=QJsonDocument::fromJson(mime->data("application/x-opticalcad-surfaces")).object();
+        auto source=deserializeProject(QJsonDocument(data["project"].toObject()).toJson(),false);
+        const auto rows=data["rows"].toArray();if(rows.empty() || project_.system.surfaces.size()+rows.size()>500)throw std::invalid_argument("Можно вставить не более 500 поверхностей");
+        const bool sameSequence=data["project"].toObject()["sequential"]==QJsonDocument::fromJson(serializeProject(project_)).object()["sequential"];
+        auto candidate=project_;const size_t count=candidate.system.surfaces.size();const size_t at=std::clamp(selected_+1,0,int(count));
+        const auto srcMaterials=data["project"].toObject()["materials"].toArray();
+        const auto dstMaterials=QJsonDocument::fromJson(serializeProject(candidate)).object()["materials"].toArray();
+        for(size_t m=0;m<source.catalog.materials.size();++m){const auto& material=source.catalog.materials[m];
+            auto found=std::find_if(candidate.catalog.materials.begin(),candidate.catalog.materials.end(),[&](const auto& a){return a.name==material.name;});
+            if(found==candidate.catalog.materials.end())candidate.catalog.materials.push_back(material);
+            else {const auto dst=std::find_if(dstMaterials.begin(),dstMaterials.end(),[&](const auto& a){return a.toObject()["name"].toString().toStdString()==material.name;});
+                const auto src=std::find_if(srcMaterials.begin(),srcMaterials.end(),[&](const auto& a){return a.toObject()["name"].toString().toStdString()==material.name;});
+                if(src!=srcMaterials.end() && dst!=dstMaterials.end() && *src!=*dst)throw std::invalid_argument("Каталоги содержат разные материалы с одним именем; согласуйте каталог перед вставкой");}
+        }
+        std::vector<size_t> oldMap(count+1);for(size_t i=0;i<=count;++i)oldMap[i]=i<at?i:i+rows.size();
+        reindexStudies(candidate,oldMap);
+        std::vector<size_t> copiedMap(source.system.surfaces.size()+1,SIZE_MAX);
+        std::vector<Surface> added;
+        for(const auto& value:rows){const int i=value.toInt(-1);if(i<0 || i>=int(source.system.surfaces.size()) || copiedMap[i]!=SIZE_MAX)throw std::invalid_argument("Некорректный диапазон буфера обмена");copiedMap[i]=at+added.size();added.push_back(source.system.surfaces[i]);}
+        if(rows.last().toInt()==int(source.system.surfaces.size()-1))copiedMap.back()=at+added.size();
+        auto remap=[&](size_t i){if(i<copiedMap.size() && copiedMap[i]!=SIZE_MAX)return copiedMap[i];
+            if(sameSequence && i<oldMap.size())return oldMap[i];
+            throw std::invalid_argument("Скопируйте также поверхности, на которые ссылаются связи или координаты");};
+        candidate.system.stop=oldMap[candidate.system.stop];
+        auto transformed=candidate.system;transformed.surfaces.insert(transformed.surfaces.begin()+at,added.size(),Surface{});
+        reindexSolves(transformed,oldMap,candidate.catalog);candidate.system=std::move(transformed);
+        candidate.system.surfaces.erase(candidate.system.surfaces.begin()+at,candidate.system.surfaces.begin()+at+added.size());
+        for(auto& face:added)if(face.coordinates.reference>=0)face.coordinates.reference=int(remap(size_t(face.coordinates.reference)));
+        candidate.system.surfaces.insert(candidate.system.surfaces.begin()+at,added.begin(),added.end());
+
+        for(auto rule:source.system.solves)if(copiedMap[rule.surface]!=SIZE_MAX){rule.surface=remap(rule.surface);
+            if(rule.kind==SolveKind::Pickup || rule.kind==SolveKind::CurvaturePickup || rule.kind==SolveKind::EdgeThickness || rule.kind==SolveKind::MarginalHeight)rule.reference=remap(rule.reference);
+            if(rule.kind==SolveKind::OverallLength){rule.first=remap(rule.first);rule.last=remap(rule.last);}
+            candidate.system.solves.push_back(rule);}
+        reindexOptimization(candidate,at,0,added.size());
+        applySolves(candidate.system,candidate.catalog);checkpoint();project_=std::move(candidate);selected_=int(at);changed();
+    } catch(const std::exception& e){error(e);}
+}
+void Window::removeSurfaces() {
+    if(project_.mode)return;
+    QSet<int> rows;for(auto* item:surfaces_->selectedItems())if(item->row()>0 && item->row()<=int(project_.system.surfaces.size()))rows.insert(item->row()-1);
+    if(rows.empty() && surfaces_->currentRow()>0 && surfaces_->currentRow()<=int(project_.system.surfaces.size()))rows.insert(surfaces_->currentRow()-1);
+    if(rows.empty() || rows.size()>=int(project_.system.surfaces.size()))return;
+    try {
+        auto candidate=project_;const size_t n=candidate.system.surfaces.size();std::vector<size_t> map(n+1);size_t out=0;
+        for(size_t i=0;i<n;++i)map[i]=rows.contains(int(i))?SIZE_MAX:out++;map[n]=out;
+        auto sorted=rows.values();std::sort(sorted.begin(),sorted.end(),std::greater<int>());
+        for(int i:sorted){candidate.system.surfaces.erase(candidate.system.surfaces.begin()+i);reindexOptimization(candidate,size_t(i),1,0);}
+        const size_t stop=candidate.system.stop;candidate.system.stop=map[stop]==SIZE_MAX?0:map[stop];
+        reindexStudies(candidate,map);reindexSolves(candidate.system,map,candidate.catalog);checkpoint();project_=std::move(candidate);selected_=0;changed();
+    }catch(const std::exception& e){error(e);}
+}
+void Window::autoApertures() {
+    if(project_.mode)return;
+    try {
+        auto candidate=project_;auto sample=resolvedSystem(candidate.system,candidate.catalog);
+        if(sample.surfaces.empty() || sample.stop>=sample.surfaces.size())return;
+        const auto original=sample;
+        for(size_t i=0;i<sample.surfaces.size();++i)if(i!=sample.stop){sample.surfaces[i].clipSemiDiameter=false;sample.surfaces[i].clearRadius=0;sample.surfaces[i].aperture={};sample.surfaces[i].obscurationInner=sample.surfaces[i].obscurationOuter=0;}
+        sample.formalGeometry=true;sample.imageSemiDiameter=0;
+        std::vector<double> radius(sample.surfaces.size());size_t passed=0;
+        const int grid=std::max(17,sample.pupilGrid);
+        const auto frames=sequentialFrames(sample,candidate.catalog);
+        for(const auto& field:sample.fields)for(const auto wave:sample.wavelengths)for(int y=0;y<grid;++y)for(int x=0;x<grid;++x){
+            const double px=2.*x/(grid-1)-1,py=2.*y/(grid-1)-1;if(px*px+py*py>1+1e-12)continue;
+            const auto path=trace(sample,candidate.catalog,pupilRay(sample,candidate.catalog,field,wave.um,px,py),false);
+            bool stopPassed=false;
+            for(size_t j=0;j<path.surfaceIndices.size();++j)if(path.surfaceIndices[j]==sample.stop && !(path.status==TraceStatus::Vignetted && path.failedSurface==sample.stop))stopPassed=true;
+            if(!stopPassed)continue;++passed;
+            for(size_t j=0;j<path.surfaceIndices.size();++j){const auto i=path.surfaceIndices[j];const auto point=frames.surfaces[i].local(path.points[j+1]);radius[i]=std::max(radius[i],std::hypot(point.x,point.y));}
+        }
+        if(!passed)throw std::invalid_argument("Нет лучей, прошедших STOP; полудиаметры не изменены");
+        for(size_t i=0;i<radius.size();++i)if(i!=sample.stop && radius[i]>0 && candidate.system.surfaces[i].enabled && original.surfaces[i].clearRadius==0 && original.surfaces[i].aperture.shape==ApertureShape::Circle && original.surfaces[i].aperture.obscuration==0)candidate.system.surfaces[i].semiDiameter=radius[i]*1.01;
+        const auto invalid=candidate.system.validate(candidate.catalog);if(!invalid.empty())throw std::invalid_argument(invalid.front());
+        checkpoint();project_=std::move(candidate);changed();status_->setText(QString("Полудиаметры по STOP: сетка %1×%1, %2 лучей, запас 1%; явные маски сохранены").arg(grid).arg(passed));
+    }catch(const std::exception& e){error(e);}
 }

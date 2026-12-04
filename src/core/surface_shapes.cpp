@@ -2,8 +2,8 @@
 #include <algorithm>
 #include <limits>
 namespace optics {
-bool hasAnamorphicSurfaces(const SequentialSystem& s){return std::any_of(s.surfaces.begin(),s.surfaces.end(),[](const auto& a){return a.profile!=SurfaceProfile::Standard;});}
-bool hasAdvancedApertures(const SequentialSystem& s){return std::any_of(s.surfaces.begin(),s.surfaces.end(),[](const auto& a){return a.aperture.shape!=ApertureShape::Circle || a.aperture.obscuration!=0;});}
+bool hasAnamorphicSurfaces(const SequentialSystem& s){return std::any_of(s.surfaces.begin(),s.surfaces.end(),[](const auto& a){return a.enabled && a.profile!=SurfaceProfile::Standard;});}
+bool hasAdvancedApertures(const SequentialSystem& s){return std::any_of(s.surfaces.begin(),s.surfaces.end(),[](const auto& a){return a.enabled && (a.aperture.shape!=ApertureShape::Circle || a.aperture.obscuration!=0);});}
 bool usesAdvancedSurfaces(const SequentialSystem& s){return hasAnamorphicSurfaces(s)||hasAdvancedApertures(s);}
 bool usesPhysicalStop(const SequentialSystem& s){return s.rayAiming == RayAiming::Legacy && (hasCoordinates(s)||hasAnamorphicSurfaces(s));}
 bool insideSurfaceAperture(const Surface& s,double x,double y) {
@@ -28,6 +28,11 @@ static bool polynomial(const Surface& s){for(double a:s.asphere)if(a!=0)return t
 double shapedSag(const Surface& s,double x,double y) {
     if(polynomial(s))return std::numeric_limits<double>::quiet_NaN();
     if(s.profile==SurfaceProfile::XYPolynomial){const auto& a=s.xySag;return a[0]*x*x+a[1]*x*y+a[2]*y*y+a[3]*x*x*x+a[4]*x*x*y+a[5]*x*y*y+a[6]*y*y*y;}
+    if(s.profile==SurfaceProfile::Biconic) {
+        const double cx=s.radiusX==0?0:1/s.radiusX, cy=s.radius==0?0:1/s.radius;
+        const double q=1-(1+s.conicX)*cx*cx*x*x-(1+s.conic)*cy*cy*y*y;
+        return q>=0 ? (cx*x*x+cy*y*y)/(1+std::sqrt(q)) : std::numeric_limits<double>::quiet_NaN();
+    }
     if(s.profile==SurfaceProfile::CylinderX)return conicSag(s.radius,s.conic,x);
     if(s.profile==SurfaceProfile::CylinderY)return conicSag(s.radius,s.conic,y);
     if(s.profile!=SurfaceProfile::Toroidal || s.conic!=0)return std::numeric_limits<double>::quiet_NaN();
@@ -42,6 +47,14 @@ Vec3 shapedNormal(const Surface& s,double x,double y) {
     auto derivative=[](double r,double k,double h){if(r==0)return 0.;const double a=1-(1+k)*(h/r)*(h/r);if(a<=0)throw std::invalid_argument("Сингулярная нормаль профиля");return h/(r*std::sqrt(a));};
     double dx=0,dy=0;
     if(s.profile==SurfaceProfile::XYPolynomial){const auto& a=s.xySag;dx=2*a[0]*x+a[1]*y+3*a[3]*x*x+2*a[4]*x*y+a[5]*y*y;dy=a[1]*x+2*a[2]*y+a[4]*x*x+2*a[5]*x*y+3*a[6]*y*y;}
+    else if(s.profile==SurfaceProfile::Biconic) {
+        const double cx=s.radiusX==0?0:1/s.radiusX,cy=s.radius==0?0:1/s.radius;
+        const double q=1-(1+s.conicX)*cx*cx*x*x-(1+s.conic)*cy*cy*y*y;
+        if(q<=0)throw std::invalid_argument("Сингулярная нормаль биконики");
+        const double r=std::sqrt(q),v=1+r,n=cx*x*x+cy*y*y;
+        dx=2*cx*x/v+n*(1+s.conicX)*cx*cx*x/(r*v*v);
+        dy=2*cy*y/v+n*(1+s.conic)*cy*cy*y/(r*v*v);
+    }
     else if(s.profile==SurfaceProfile::CylinderX)dx=derivative(s.radius,s.conic,x);
     else if(s.profile==SurfaceProfile::CylinderY)dy=derivative(s.radius,s.conic,y);
     else {

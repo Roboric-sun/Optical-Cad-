@@ -12,9 +12,10 @@ bool imageThicknessLinked(const SequentialSystem& s) {
     if (s.surfaces.empty()) return false;
     const size_t last = s.surfaces.size() - 1;
     return std::any_of(s.solves.begin(), s.solves.end(), [&](const auto& a) {
-        return a.parameter == SolveParameter::Thickness &&
-               (a.surface == last || (a.kind == SolveKind::Pickup && a.reference == last) ||
-                (a.kind == SolveKind::OverallLength && a.last == s.surfaces.size()));
+        return (a.parameter == SolveParameter::Thickness && a.surface == last) ||
+               (a.kind == SolveKind::Pickup && a.reference == last &&
+                 (a.sourceParameter < 0 ? a.parameter : SolveParameter(a.sourceParameter)) == SolveParameter::Thickness) ||
+               (a.kind == SolveKind::OverallLength && a.last == s.surfaces.size());
     });
 }
 static void applySolvesImpl(SequentialSystem& s, const Catalog* catalog) {
@@ -30,7 +31,7 @@ static void applySolvesImpl(SequentialSystem& s, const Catalog* catalog) {
     };
     for (const auto& a : s.solves) {
         if (a.surface >= n || int(a.parameter) < 0 || int(a.parameter) > 1 ||
-            int(a.kind) < 0 || int(a.kind) > 4 || !std::isfinite(a.scale) ||
+            int(a.kind) < 0 || int(a.kind) > 4 || a.sourceParameter < -1 || a.sourceParameter > 1 || !std::isfinite(a.scale) ||
             !std::isfinite(a.offset) || !std::isfinite(a.value) || !std::isfinite(a.height))
             throw std::invalid_argument("Некорректная связь параметра");
         auto& rule = rules[node(a.surface, a.parameter)];
@@ -38,6 +39,7 @@ static void applySolvesImpl(SequentialSystem& s, const Catalog* catalog) {
         rule = &a;
         if ((a.kind == SolveKind::Pickup || a.kind == SolveKind::CurvaturePickup) && a.reference >= n)
             throw std::invalid_argument("Поверхность-источник связи не существует");
+        if(a.sourceParameter>=0 && a.kind!=SolveKind::Pickup)throw std::invalid_argument("Параметр-источник задаётся только для связи значения");
         if (a.kind == SolveKind::CurvaturePickup && a.parameter != SolveParameter::Radius)
             throw std::invalid_argument("Связь кривизны управляет только радиусом");
         if ((a.kind == SolveKind::EdgeThickness || a.kind == SolveKind::OverallLength) && a.parameter != SolveParameter::Thickness)
@@ -95,7 +97,7 @@ static void applySolvesImpl(SequentialSystem& s, const Catalog* catalog) {
         if (const auto* a = rules[id]) {
             switch (a->kind) {
             case SolveKind::Pickup:
-                result = a->scale * evaluate(node(a->reference, a->parameter)) + a->offset;
+                result = a->scale * evaluate(node(a->reference, a->sourceParameter < 0 ? a->parameter : SolveParameter(a->sourceParameter))) + a->offset;
                 break;
             case SolveKind::CurvaturePickup: {
                 const double radius = evaluate(node(a->reference, SolveParameter::Radius));

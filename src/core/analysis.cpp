@@ -234,13 +234,13 @@ static std::optional<WaveSample> waveSample(const PreparedTrace& geometry, Field
 }
 static void requireWaveOptics(const SequentialSystem& s) {
     if (s.inputStokes || std::any_of(s.surfaces.begin(), s.surfaces.end(),
-            [](const Surface& surface) { return !surface.coating.empty(); }))
+            [](const Surface& surface) { return surface.enabled && !surface.coating.empty(); }))
         throw std::invalid_argument("OPD/PSF/MTF с покрытиями и поляризацией требуют векторного волнового расчёта");
     if (!s.experimentalZemaxAnalysis && (hasCoordinates(s) || usesAdvancedSurfaces(s)))
         throw std::invalid_argument("OPD/PSF/MTF этих профилей/масок/координат ещё не аттестованы; используйте геометрический анализ");
 }
 Wavefront wavefront(const SequentialSystem& s, const Catalog& c, Field f, int grid) {
-    if (std::any_of(s.surfaces.begin(), s.surfaces.end(), [](const Surface& a) { return a.idealFocalLength != 0; }))
+    if (std::any_of(s.surfaces.begin(), s.surfaces.end(), [](const Surface& a) { return a.enabled && a.idealFocalLength != 0; }))
         throw std::invalid_argument("Волновой фронт идеальной параксиальной линзы не поддерживается");
     if (!s.solves.empty()) return wavefront(resolvedSystem(s, c), c, f, grid);
     if (grid < 3 || grid > 129) throw std::invalid_argument("Wavefront grid must be 3–129");
@@ -324,7 +324,7 @@ static void fft2(std::vector<Complex>& a, int n) {
     }
 }
 Diffraction diffraction(const SequentialSystem& s, const Catalog& c, Field f, int n) {
-    if (std::any_of(s.surfaces.begin(), s.surfaces.end(), [](const Surface& a) { return a.idealFocalLength != 0; }))
+    if (std::any_of(s.surfaces.begin(), s.surfaces.end(), [](const Surface& a) { return a.enabled && a.idealFocalLength != 0; }))
         throw std::invalid_argument("Дифракция идеальной параксиальной линзы не поддерживается");
     if (!s.solves.empty()) return diffraction(resolvedSystem(s, c), c, f, n);
     requireWaveOptics(s);
@@ -397,7 +397,7 @@ Diffraction diffraction(const SequentialSystem& s, const Catalog& c, Field f, in
 }
 Diffraction polychromaticDiffraction(const SequentialSystem& sys, const Catalog& c, Field field,
                                     int size, int grid) {
-    if (std::any_of(sys.surfaces.begin(), sys.surfaces.end(), [](const Surface& a) { return a.idealFocalLength != 0; }))
+    if (std::any_of(sys.surfaces.begin(), sys.surfaces.end(), [](const Surface& a) { return a.enabled && a.idealFocalLength != 0; }))
         throw std::invalid_argument("Дифракция идеальной параксиальной линзы не поддерживается");
     auto s = resolvedSystem(sys, c);
     requireWaveOptics(s);
@@ -433,11 +433,11 @@ Diffraction polychromaticDiffraction(const SequentialSystem& sys, const Catalog&
         double A = 1, B = 0, C = 0, D = 1, n = 1;
         for (size_t i = 0; i < s.surfaces.size(); ++i) {
             const auto& sf = s.surfaces[i];
-            if (sf.kind == SurfaceKind::Mirror || sf.tilt.norm2() || sf.decenter.norm2())
+            if (sf.enabled && (sf.kind == SurfaceKind::Mirror || sf.tilt.norm2() || sf.decenter.norm2()))
                 throw std::invalid_argument("Exit-pupil diffraction requires centered refractors");
-            const double nn = sf.kind == SurfaceKind::Stop ? n : c.get(sf.material).index(w);
+            const double nn = !sf.enabled || sf.kind == SurfaceKind::Stop ? n : c.get(sf.material).index(w);
             if (i >= s.stop) {
-                const double power = sf.radius == 0 ? 0 : (nn - n) / sf.radius;
+                const double power = !sf.enabled || sf.radius == 0 ? 0 : (nn - n) / sf.radius;
                 C -= power * A; D -= power * B;
                 if (i + 1 < s.surfaces.size()) { A += sf.thickness / nn * C; B += sf.thickness / nn * D; }
             }
@@ -592,7 +592,7 @@ OptimizationResult optimizeRadii(SequentialSystem& system, const Catalog& c, siz
         bool changed = false;
         for (size_t i = 0; i < s.surfaces.size(); ++i) {
             if (progress && !progress(pass, iterations, out.after)) { out.cancelled = true; return out; }
-            if (s.surfaces[i].radius == 0 || s.surfaces[i].kind != SurfaceKind::Refract ||
+            if (!s.surfaces[i].enabled || s.surfaces[i].radius == 0 || s.surfaces[i].kind != SurfaceKind::Refract ||
                 isSolved(s, SolveParameter::Radius, i))
                 continue;
             auto original = s;

@@ -6,6 +6,7 @@
 #include <QResizeEvent>
 #include <QToolBar>
 #include <QWheelEvent>
+#include <QToolTip>
 #include <algorithm>
 
 using namespace optics;
@@ -139,6 +140,7 @@ void PlotWidget::wheelEvent(QWheelEvent* e) {
         }
         if (axis.rect.contains(cursor)) selected = &axis;
     }
+    if(view==View::Layout && equalLayoutAxes){xOnly=false;yOnly=false;}
     const double oldZoom = zoom, oldX = zoomX, oldY = zoomY;
     if (xOnly) zoomX = std::clamp(zoomX * requested, .05, 100.);
     else if (yOnly) zoomY = std::clamp(zoomY * requested, .05, 100.);
@@ -188,6 +190,17 @@ void PlotWidget::mousePressEvent(QMouseEvent* e) {
     }
 }
 void PlotWidget::mouseMoveEvent(QMouseEvent* e) {
+    for (const auto& a : axes_) if (a.rect.contains(e->position())) {
+        const double x=a.xmin+(e->position().x()-a.rect.left())/a.rect.width()*(a.xmax-a.xmin);
+        const double y=a.ymax-(e->position().y()-a.rect.top())/a.rect.height()*(a.ymax-a.ymin);
+        emit cursorPosition(QString("%1: %2   %3: %4").arg(a.xLabel.isEmpty()?"X":a.xLabel).arg(x,0,'g',9).arg(a.yLabel.isEmpty()?"Y":a.yLabel).arg(y,0,'g',9));
+        if(e->buttons() & (Qt::MiddleButton | Qt::RightButton)) {
+            panX-=(e->position().x()-lastMouse.x())/a.rect.width()*(a.xmax-a.xmin)/a.baseXSpan;
+            panY+=(e->position().y()-lastMouse.y())/a.rect.height()*(a.ymax-a.ymin)/a.baseYSpan;
+            lastMouse=e->pos();setCursor(Qt::ClosedHandCursor);update();
+        } else unsetCursor();
+        break;
+    }
     if (view == View::Scene && (e->buttons() & Qt::LeftButton)) {
         yaw += (e->position().x() - lastMouse.x()) * .5;
         pitch = std::clamp(pitch + (e->position().y() - lastMouse.y()) * .5, -85., 85.);
@@ -195,6 +208,8 @@ void PlotWidget::mouseMoveEvent(QMouseEvent* e) {
         update();
     }
 }
+void PlotWidget::mouseReleaseEvent(QMouseEvent* e){unsetCursor();QWidget::mouseReleaseEvent(e);}
+void PlotWidget::leaveEvent(QEvent* e){emit cursorPosition({});unsetCursor();QWidget::leaveEvent(e);}
 static void drawTicks(QPainter& painter, const PlotWidget::AxisView& axis, bool grid) {
     auto r=axis.rect;
     for (bool horizontal : {true, false}) {
@@ -239,7 +254,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
         return;
     }
     auto& d = *data_;
-    const auto warning = zemaxAnalysisWarning(d.project.workspace);
+    const auto warning = (requiresFormalGeometry(d.project.system)?QString("ФОРМАЛЬНОЕ РЕШЕНИЕ — физически недостоверная геометрия. "):QString())+zemaxAnalysisWarning(d.project.workspace);
     if (!warning.isEmpty()) {
         const QRectF banner(area.left(), area.top(), area.width(), 32);
         p.save();
@@ -291,7 +306,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             const double spanX=object.size.x,spanY=object.size.y;
             const double xmin=panX*spanX-spanX/(2*zoom*zoomX),xmax=panX*spanX+spanX/(2*zoom*zoomX);
             const double ymin=panY*spanY-spanY/(2*zoom*zoomY),ymax=panY*spanY+spanY/(2*zoom*zoomY);
-            axes_.push_back({mapRect,xmin,xmax,ymin,ymax,spanX,spanY});
+            axes_.push_back({mapRect,xmin,xmax,ymin,ymax,spanX,spanY,"X, мм","Y, мм"});
             p.drawImage(mapRect,image,QRectF((xmin/spanX+.5)*dt.nx,(.5-ymax/spanY)*dt.ny,
                                            (xmax-xmin)/spanX*dt.nx,(ymax-ymin)/spanY*dt.ny));
             drawTicks(p,axes_.back(),false);
@@ -365,11 +380,17 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             xmax = xmin + 1;
         if (ymax <= ymin)
             ymax = ymin + 1;
+        if(xl.endsWith("мм") && yl.endsWith("мм")) {
+            const double cx=(xmin+xmax)/2,cy=(ymin+ymax)/2;
+            const double units=std::max((xmax-xmin)/area.width(),(ymax-ymin)/area.height());
+            xmin=cx-units*area.width()/2;xmax=cx+units*area.width()/2;
+            ymin=cy-units*area.height()/2;ymax=cy+units*area.height()/2;
+        }
         const double baseX = xmax-xmin, baseY = ymax-ymin;
         const double cx = (xmin+xmax)/2 + panX*baseX, cy = (ymin+ymax)/2 + panY*baseY;
         const double dx = baseX/(2*zoom*zoomX), dy = baseY/(2*zoom*zoomY);
         xmin = cx-dx; xmax = cx+dx; ymin = cy-dy; ymax = cy+dy;
-        axes_.push_back({area,xmin,xmax,ymin,ymax,baseX,baseY});
+        axes_.push_back({area,xmin,xmax,ymin,ymax,baseX,baseY,xl,yl});
         drawTicks(p,axes_.back(),grid);
         p.setPen(QColor("#d0deec"));
         p.drawRect(area);
@@ -385,18 +406,19 @@ void PlotWidget::paintEvent(QPaintEvent*) {
     };
     targets.clear();
     const auto visibleSurface = [&](size_t index) {
-        return index+1 >= size_t(d.layoutStart) && (!d.layoutEnd || index+1 <= size_t(d.layoutEnd));
+        return sys.surfaces[index].enabled && index+1 >= size_t(d.layoutStart) && (!d.layoutEnd || index+1 <= size_t(d.layoutEnd));
     };
     const auto visibleRayPoint = [&](const RayTrace& path, size_t index) {
         if (index == 0) return d.layoutStart == 0;
         if (index > path.surfaceIndices.size()) return d.layoutEnd == 0;
         return visibleSurface(path.surfaceIndices[index-1]);
     };
-    if(view==View::Layout && (hasCoordinates(sys) || usesAdvancedSurfaces(sys) ||
+    if(view==View::Layout && (std::any_of(sys.surfaces.begin(),sys.surfaces.end(),[](const auto& a){return !a.enabled || a.poseOrder!=CoordinateOrder::TranslateThenTilt;}) || d.project.workspace.contains("globalOriginSurface") || hasCoordinates(sys) || usesAdvancedSurfaces(sys) ||
                               layoutProjection!=0 || d.layoutStart>0 || d.layoutEnd>0)) {
         try {
             const auto frames=sequentialFrames(sys,cat);const auto clear=clearSemiDiameters(sys);
-            auto xy=[&](Vec3 p){return layoutProjection==0 ? QPointF(p.z,p.y) : layoutProjection==1 ? QPointF(p.z,p.x) : QPointF(p.x,p.y);};
+            const auto origin=globalCoordinateOrigin(d.project);
+            auto xy=[&](Vec3 p){p=p-origin;return layoutProjection==0 ? QPointF(p.z,p.y) : layoutProjection==1 ? QPointF(p.z,p.x) : QPointF(p.x,p.y);};
             double xmin=0,xmax=0,ymin=0,ymax=0;
             auto include=[&](Vec3 p){const auto a=xy(p);xmin=std::min(xmin,a.x());xmax=std::max(xmax,a.x());ymin=std::min(ymin,a.y());ymax=std::max(ymax,a.y());};
             std::vector<std::vector<Vec3>> faces;
@@ -645,8 +667,10 @@ void PlotWidget::paintEvent(QPaintEvent*) {
                     wave = i;
             p.setPen(Qt::NoPen);
             p.setBrush(colors[wave % 5]);
-            p.drawEllipse(map((sample.image.x - sp.centroid.x) * units,
-                              (sample.image.y - sp.centroid.y) * units), markerRadius, markerRadius);
+            const auto point=map((sample.image.x-sp.centroid.x)*units,(sample.image.y-sp.centroid.y)*units);
+            if(markerShape==1){p.setPen(QPen(colors[wave%5],lineWidth));p.drawLine(point+QPointF(-markerRadius,0),point+QPointF(markerRadius,0));p.drawLine(point+QPointF(0,-markerRadius),point+QPointF(0,markerRadius));}
+            else if(markerShape==2)p.drawRect(QRectF(point-QPointF(markerRadius,markerRadius),QSizeF(2*markerRadius,2*markerRadius)));
+            else p.drawEllipse(point,markerRadius,markerRadius);
         }
         p.restore();
         p.setPen(QColor("#637b8e"));
@@ -696,7 +720,7 @@ void PlotWidget::paintEvent(QPaintEvent*) {
             const double xmax = 1/ (zoom*zoomX) + panX*2;
             const double ymin = -limit/(zoom*zoomY) + panY*2*limit;
             const double ymax = limit/(zoom*zoomY) + panY*2*limit;
-            axes_.push_back({panel,xmin,xmax,ymin,ymax,2,2*limit});
+            axes_.push_back({panel,xmin,xmax,ymin,ymax,2,2*limit,"Координата зрачка",d.fan.angular?"Угол, угл. мин":"Аберрация, мкм"});
             auto map = [&](double x, double y) {
                 return QPointF(panel.left()+(x-xmin)/(xmax-xmin)*panel.width(),
                                panel.bottom()-(y-ymin)/(ymax-ymin)*panel.height());

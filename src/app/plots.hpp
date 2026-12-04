@@ -52,6 +52,8 @@ class PlotWidget : public QWidget {
     bool independent = false;
     bool logarithmic = false, grid = true;
     bool officePresentation = false;
+    bool equalLayoutAxes = true;
+    int markerShape=0; // circle, cross, square
     int layoutProjection=0; // ZY, ZX, XY
     double markerRadius = 2, lineWidth = 1.6;
     bool spotInMillimeters = false;
@@ -60,6 +62,7 @@ class PlotWidget : public QWidget {
     struct AxisView {
         QRectF rect;
         double xmin, xmax, ymin, ymax, baseXSpan, baseYSpan;
+        QString xLabel,yLabel;
     };
     const std::vector<AxisView>& axisViews() const { return axes_; }
     void setZoom(double value) { zoom=std::clamp(value,.2,8.); emit viewChanged(zoom); update(); }
@@ -78,12 +81,15 @@ class PlotWidget : public QWidget {
     }
   signals:
     void viewChanged(double zoom);
+    void cursorPosition(QString text);
 
   protected:
     void paintEvent(QPaintEvent*) override;
     void wheelEvent(QWheelEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
+    void mouseReleaseEvent(QMouseEvent*) override;
+    void leaveEvent(QEvent*) override;
     void resizeEvent(QResizeEvent*) override;
 
   private:

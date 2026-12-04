@@ -2,6 +2,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QMainWindow>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -393,7 +394,8 @@ RibbonGroup::RibbonGroup(const QString& title, QWidget* parent) : QWidget(parent
     auto* box = new QVBoxLayout(this);
     box->setContentsMargins(2, 3, 4, 0);
     box->setSpacing(1);
-    auto* body = new QWidget;
+    auto* body = new QWidget;body_=body;
+    compact_=new QToolButton;compact_->setObjectName("compactRibbonGroup");compact_->setText(title);compact_->setIcon(officeIcon("settings"));compact_->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);compact_->setPopupMode(QToolButton::InstantPopup);compact_->hide();box->addWidget(compact_,1);
     commands_ = new QHBoxLayout(body);
     commands_->setContentsMargins(0, 0, 0, 0);
     commands_->setSpacing(1);
@@ -498,4 +500,17 @@ void OfficeTitleBar::mouseDoubleClickEvent(QMouseEvent* e) {
         else
             window_->showMaximized();
     }
+}
+
+void RibbonGroup::setCompact(bool compact) {
+    if(compact && !compact_->menu()) {
+        auto* menu=new QMenu(compact_);
+        for(auto* button:body_->findChildren<QToolButton*>())if(button->property("ribbonCommand").toBool()){
+            auto* action=menu->addAction(button->icon(),QString(button->text()).replace('\n',' '));
+            action->setEnabled(button->isEnabled());connect(action,&QAction::triggered,button,&QToolButton::click);
+            if(button->menu())action->setMenu(button->menu());
+        }
+        compact_->setMenu(menu);
+    }
+    body_->setVisible(!compact);compact_->setVisible(compact);updateGeometry();
 }

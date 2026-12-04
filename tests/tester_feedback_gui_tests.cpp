@@ -174,7 +174,7 @@ size_t testerFeedbackGUIChecks(Window& w,const QString& dir) {
     w.setProject(eye);w.recalculate();
     auto wheel=[](PlotWidget& plot,QPointF at){QWheelEvent event(at,plot.mapToGlobal(at.toPoint()),{},QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);QApplication::sendEvent(&plot,&event);plot.grab();};
     for(auto view : {View::Layout,View::Spot,View::Fan,View::OPD,View::Wavefront,View::PSF,View::MTF,View::RMS,View::Longitudinal,View::FieldCurvature,View::ChromaticFocus,View::GeometricMTF}) {
-        PlotWidget plot(view);plot.resize(960,600);plot.setData(readyResults(w));plot.show();plot.grab();
+        PlotWidget plot(view);plot.equalLayoutAxes=false;plot.resize(960,600);plot.setData(readyResults(w));plot.show();plot.grab();
         check(!plot.axisViews().empty(),"Analysis exposes painted axes for interaction");
         auto first=plot.axisViews().front();
         if (view == View::Spot)

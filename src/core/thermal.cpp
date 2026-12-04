@@ -112,9 +112,9 @@ std::vector<ThermalFocusSample> focusResolvedAtConditions(const SequentialSystem
     std::vector<std::string> gaps;
     std::string current = "AIR";
     for (const auto& surface : nominal.surfaces) {
-        if (surface.kind == SurfaceKind::Mirror || surface.idealFocalLength != 0)
+        if (surface.enabled && (surface.kind == SurfaceKind::Mirror || surface.idealFocalLength != 0))
             throw std::invalid_argument("Терморасчёт фокуса поддерживает преломляющие поверхности и диафрагмы");
-        const auto next = surface.kind == SurfaceKind::Stop ? current : surface.material;
+        const auto next = !surface.enabled || surface.kind == SurfaceKind::Stop ? current : surface.material;
         if (next != current && current != "AIR" && next != "AIR")
             throw std::invalid_argument("Для склеенных элементов нужна модель совместного расширения");
         if (next != "AIR" && !data.contains(next)) {
@@ -142,7 +142,7 @@ std::vector<ThermalFocusSample> focusResolvedAtConditions(const SequentialSystem
         std::set<std::string> filmOnly;
         for (const auto& surface : nominal.surfaces)
             for (const auto& layer : surface.coating.layers)
-                if (layer.material != "AIR" && !data.contains(layer.material))
+                if (surface.enabled && layer.material != "AIR" && !data.contains(layer.material))
                     filmOnly.insert(layer.material);
         for (const auto& name : filmOnly) spectral.materials.push_back(catalog.get(name));
     }

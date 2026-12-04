@@ -14,6 +14,11 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
     auto errors = model.system.validate(model.catalog);
     const auto warning = zemaxAnalysisWarning(model.workspace);
     result->geometryWarning = warning;
+    for(size_t i=0;i<model.system.surfaces.size();++i) if(model.system.surfaces[i].thickness<=0) {
+        if(!result->geometryWarning.isEmpty())result->geometryWarning+='\n';
+        result->geometryWarning+=QString("Строка %1: Толщина до следующей поверхности = %2 мм. Расчёт по введённому значению.").arg(i+1).arg(model.system.surfaces[i].thickness,0,'g',12);
+    }
+    if(requiresFormalGeometry(model.system))result->geometryWarning.prepend("ФОРМАЛЬНОЕ РЕШЕНИЕ — физически недостоверная геометрия.\n");
     const bool angular = model.system.afocalImageSpace;
     const auto importWarnings = model.workspace["zemaxImport"].toObject()["warnings"].toArray();
     for (const auto& warning : importWarnings) {
@@ -73,7 +78,7 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
             }
             QString focus;
             if (angular) {
-                focus = "Афокальное пространство";
+                focus = "Афокальное пространство · EFL = ∞ (конечный фокус отсутствует)";
                 try {
                     const auto m = angularScale(model.system, model.catalog, f).matrix;
                     focus += QString(" · Увеличение X %1×, Y %2×").arg(m[0], 0, 'g', 5).arg(m[3], 0, 'g', 5);
@@ -91,7 +96,7 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
                         differentialFirstOrder(model.system, model.catalog,
                                                model.system.wavelengths[model.system.primary].um)
                                 .afocal
-                            ? "Афокальная система · первый порядок 4×4"
+                            ? "Афокальная система · EFL = ∞ · первый порядок 4×4"
                             : "Локальная система · первый порядок 4×4";
                 } catch (...) {
                     focus = "Параксиальный расчёт неприменим";
@@ -106,7 +111,7 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
             const auto clear = clearSemiDiameters(resolvedSystem(model.system, model.catalog));
             int trimmed = 0;
             for (size_t i = 0; i < clear.size(); ++i)
-                if (model.system.surfaces[i].clipSemiDiameter && clear[i] < model.system.surfaces[i].semiDiameter - 1e-8)
+                if (model.system.surfaces[i].enabled && model.system.surfaces[i].clipSemiDiameter && clear[i] < model.system.surfaces[i].semiDiameter - 1e-8)
                     ++trimmed;
             if (trimmed) {
                 if (!result->geometryWarning.isEmpty()) result->geometryWarning += '\n';
@@ -129,6 +134,8 @@ std::shared_ptr<Results> sequentialAnalysis(Project project, int selectedField,
         } catch (const std::exception& e) {
             result->error = QString::fromStdString(e.what());
         }
+    if(requiresFormalGeometry(model.system))result->summary.prepend("ФОРМАЛЬНОЕ РЕШЕНИЕ · ");
+    if(model.workspace.contains("lastFocus"))result->summary+= " · " + model.workspace["lastFocus"].toString();
     if (!result->error.isEmpty())
         result->summary = result->error;
     return result;

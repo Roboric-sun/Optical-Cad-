@@ -48,8 +48,10 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
         out.push_back("Афокальный режим требует поля в углах или высотах объекта");
     if (surfaces.empty() || surfaces.size() > 500)
         out.push_back("Нужно от 1 до 500 поверхностей");
-    if (stop >= surfaces.size())
+    if (stop >= surfaces.size() || (stop < surfaces.size() && !surfaces[stop].enabled))
         out.push_back("Диафрагма не существует");
+    if (!std::isfinite(objectSemiDiameter) || objectSemiDiameter < 0 || !std::isfinite(imageSemiDiameter) || imageSemiDiameter < 0)
+        out.push_back("Некорректный световой полудиаметр объекта / изображения");
     if (!std::isfinite(pupilDiameter) || pupilDiameter <= 0 || pupilDiameter > 1e5)
         out.push_back("Некорректный диаметр зрачка");
     if (!std::isfinite(objectDistance) || objectDistance < 0 || !std::isfinite(defocus) ||
@@ -79,7 +81,6 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
     for (const auto& w : wavelengths) { waveWeight += w.weight; spectral.push_back(w.um); }
     if (!std::isfinite(fieldWeight) || !std::isfinite(waveWeight))
         out.push_back("Сумма весов полей или волн переполняется");
-    bool reflected = false;
     for (size_t i = 0; i < surfaces.size(); ++i) {
         auto& s = surfaces[i];
         if (!s.coating.empty()) {
@@ -91,9 +92,12 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
                 validateCoating(s.coating, catalog, spectral);
             } catch (const std::exception& e) { out.push_back(s.name + ": " + e.what()); }
         }
-        if (s.kind == SurfaceKind::Mirror) reflected = !reflected;
+        if (!s.enabled) {
+            if (!std::isfinite(s.thickness)) out.push_back("Некорректная толщина исключённой поверхности " + std::to_string(i+1));
+            continue;
+        }
         if (int(s.kind) < 0 || int(s.kind) > int(SurfaceKind::Stop)) out.push_back("Неизвестный тип поверхности");
-        if (!std::isfinite(s.radius) || !std::isfinite(s.thickness) || (s.thickness < 0 && !reflected && !signedMirrorSpacing) ||
+        if (!std::isfinite(s.radius) || !std::isfinite(s.thickness) ||
             !std::isfinite(s.semiDiameter) || s.semiDiameter <= 0 || !std::isfinite(s.conic) ||
             !finite(s.tilt) || !finite(s.decenter) || !std::isfinite(s.transmission) ||
             s.transmission < 0 || s.transmission > 1 || !std::isfinite(s.reflectivity) || !std::isfinite(s.clearRadius) || s.clearRadius < 0 ||
@@ -101,7 +105,8 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
             !std::isfinite(s.obscurationOuter) || s.obscurationInner < 0 || s.obscurationOuter < s.obscurationInner || (s.coordinateOnly && (i == stop || s.kind != SurfaceKind::Stop)) ||
             s.reflectivity < 0 || s.reflectivity > 1)
             out.push_back("Некорректная геометрия поверхности " + std::to_string(i + 1));
-        if(int(s.profile)<0 || int(s.profile)>4 || !std::isfinite(s.rotationRadius) ||
+        if(int(s.profile)<0 || int(s.profile)>5 || !std::isfinite(s.rotationRadius) || !std::isfinite(s.radiusX) || !std::isfinite(s.conicX) || int(s.poseOrder)<0 || int(s.poseOrder)>1 ||
+           (s.profile!=SurfaceProfile::Biconic && (s.radiusX!=0 || s.conicX!=0)) ||
            (s.profile!=SurfaceProfile::Toroidal && s.rotationRadius!=0))out.push_back("Некорректный профиль поверхности");
         bool xy=false;for(double a:s.xySag){xy|=a!=0;if(!std::isfinite(a))out.push_back("Некорректный коэффициент XY");}
         if((s.profile!=SurfaceProfile::XYPolynomial&&xy)||(s.profile==SurfaceProfile::XYPolynomial&&(s.radius!=0||s.conic!=0)))out.push_back("XY полином требует плоскую базу R=0, k=0; коэффициенты разрешены только у XY");
@@ -143,7 +148,7 @@ std::vector<std::string> SequentialSystem::validate(const Catalog& catalog) cons
     try {sequentialFrames(*this);}catch(const std::exception& e){out.push_back(e.what());}
     const auto clear = clearSemiDiameters(*this);
     for (size_t i = 0; i < surfaces.size(); ++i)
-        if (surfaces[i].clipSemiDiameter && (!(clear[i] > 1e-9) || !std::isfinite(clear[i]) ||
+        if (surfaces[i].enabled && surfaces[i].clipSemiDiameter && (!(clear[i] > 1e-9) || !std::isfinite(clear[i]) ||
             !std::isfinite(sag(surfaces[i], clear[i], 0))))
             out.push_back("Нулевой просвет на поверхности " + std::to_string(i + 1) +
                           ": проверьте пересечение соседних поверхностей и область профиля");
@@ -195,7 +200,7 @@ std::optional<SurfaceHit> intersectFramedSurface(const Surface& s, const RigidFr
     if(s.profile==SurfaceProfile::XYPolynomial)return intersectXYPolynomial(s,pose,ray,aperture);
     Vec3 o = pose.local(ray.origin), d = pose.inverseRotate(ray.direction);
     std::vector<double> roots;
-    bool poly = false;
+    bool poly = s.profile == SurfaceProfile::Biconic;
     for (double a : s.asphere)
         poly |= a != 0;
     for (double a : s.oddAsphere) poly |= a != 0;
@@ -292,23 +297,25 @@ RayTrace PreparedTrace::trace(Ray ray, bool toImage, size_t through, bool apertu
             !std::isfinite(ray.wavelength) || ray.wavelength < .2 || ray.wavelength > 5 || sys.surfaces.empty())
             throw std::invalid_argument("Invalid ray");
         ray.direction = ray.direction.unit();
+        if (aperture && sys.objectDistance > 0 && sys.objectSemiDiameter > 0) {
+            const auto pose = RigidFrame::fromPose({{0,0,-sys.objectDistance},sys.objectTilt});
+            const auto o = pose.local(ray.origin), d = pose.inverseRotate(ray.direction);
+            if (std::abs(d.z)<1e-12 || std::hypot(o.x-d.x*o.z/d.z,o.y-d.y*o.z/d.z)>sys.objectSemiDiameter) {
+                out.status=TraceStatus::Vignetted; return out;
+            }
+        }
         if (!ray.polarization && trackPolarization)
             ray.polarization = Polarization{transverseAxis(ray.direction, {1, 0, 0}), sys.inputStokes.value_or(Vec3{})};
         if (ray.polarization && (!validStokes(ray.polarization->stokes) || !finite(ray.polarization->axis)))
             throw std::invalid_argument("Некорректное состояние поляризации луча");
         for (size_t i = 0; i < sys.surfaces.size() && i <= through; ++i) {
             auto& s = sys.surfaces[i];
-            if (s.coordinateOnly) continue;
+            if (s.coordinateOnly || !s.enabled) continue;
             const auto& p=frames.surfaces.at(i);
-            const bool advanced=s.profile!=SurfaceProfile::Standard || s.aperture.shape!=ApertureShape::Circle || s.aperture.obscuration>0;
-            // A blocked first geometric contact cannot tunnel through an opaque
-            // mask and reappear at a later open root of the same surface.
-            const bool simpleNative = !advanced && s.clipSemiDiameter && aperture &&
-                sys.rayAiming == RayAiming::Legacy;
-            auto hit = intersectFramedSurface(s, p, ray, simpleNative);
+            auto hit = intersectFramedSurface(s, p, ray, false);
             double segmentSign = 1;
-            if (!hit && i > 0 && sys.rayAiming != RayAiming::Legacy &&
-                (sys.signedMirrorSpacing || sys.surfaces[i-1].thickness == 0)) {
+            if (!hit && i > 0 &&
+                (sys.formalGeometry || sys.signedMirrorSpacing || sys.surfaces[i-1].thickness <= 0)) {
                 // A signed sequential prescription may put the next interface
                 // behind the last one. Keep the ray direction and use signed OPL.
                 auto reverse = ray;
@@ -324,6 +331,9 @@ RayTrace PreparedTrace::trace(Ray ray, bool toImage, size_t through, bool apertu
             }
             out.opl += segmentSign * n * hit->distance;
             attenuate(hit->distance);
+            out.points.push_back(hit->point);
+            out.surfaceIndices.push_back(i);
+            out.exitPoint=hit->point;out.exitDirection=ray.direction;out.index=n;out.exitPolarization=ray.polarization;
             if (aperture) {
                 const auto point = p.local(hit->point);
                 if (!insideSurfaceAperture(s,point.x,point.y) ||
@@ -331,8 +341,6 @@ RayTrace PreparedTrace::trace(Ray ray, bool toImage, size_t through, bool apertu
                     out.status = TraceStatus::Vignetted; out.failedSurface = i; return out;
                 }
             }
-            out.points.push_back(hit->point);
-            out.surfaceIndices.push_back(i);
             if (s.coating.polarizer) {
                 const auto result = applyPolarizer(*s.coating.polarizer, ray.polarization,
                                                    ray.direction, p.basis[0], p.basis[1]);
@@ -395,7 +403,7 @@ RayTrace PreparedTrace::trace(Ray ray, bool toImage, size_t through, bool apertu
                 return out;
             }
             double t = -origin.z / direction.z;
-            if (t < 0 && !sys.virtualImage) {
+            if (t < 0 && !sys.virtualImage && sys.surfaces.back().thickness >= 0 && !sys.formalGeometry) {
                 out.status = TraceStatus::Miss;
                 return out;
             }
@@ -404,6 +412,9 @@ RayTrace PreparedTrace::trace(Ray ray, bool toImage, size_t through, bool apertu
             if (!out.backwardImageProjection) attenuate(t);
             out.imageLocal=frames.image.local(out.image);
             out.points.push_back(out.image);
+            if (aperture && sys.imageSemiDiameter > 0 && std::hypot(out.imageLocal.x,out.imageLocal.y) > sys.imageSemiDiameter) {
+                out.status = TraceStatus::Vignetted; out.failedSurface = sys.surfaces.size(); return out;
+            }
         }
         out.status = TraceStatus::Complete;
     } catch (const std::exception&) {
@@ -421,7 +432,7 @@ PreparedTrace::PreparedTrace(const SequentialSystem& s, const Catalog& c, bool a
       clear(apertures || hasCoordinates(s) ? clearSemiDiameters(s) : std::vector<double>{}),
       local(hasCoordinates(s)), physicalStop(usesPhysicalStop(s)),
       trackPolarization(s.inputStokes || std::any_of(s.surfaces.begin(), s.surfaces.end(),
-          [](const auto& surface) { return !surface.coating.empty(); })) {
+          [](const auto& surface) { return surface.enabled && !surface.coating.empty(); })) {
     if (s.rayAiming == RayAiming::Legacy || s.stop >= s.surfaces.size() ||
         s.primary >= s.wavelengths.size()) return;
     const auto& first = frames.surfaces.front();
@@ -642,7 +653,7 @@ double apertureDiameter(const SequentialSystem& sys, const Catalog& c, ApertureT
     if (type != ApertureType::ImageNA) throw std::invalid_argument("Неизвестный тип апертуры");
     double n = 1;
     for (const auto& surface : s.surfaces)
-        if (surface.kind == SurfaceKind::Refract) n = c.get(surface.material).index(w);
+        if (surface.enabled && surface.kind == SurfaceKind::Refract) n = c.get(surface.material).index(w);
     if (value >= n) throw std::invalid_argument("NA изображения должна быть меньше показателя выходной среды");
     const double power = std::abs(p.matrix[2] + (s.objectDistance > 0 ? p.matrix[3] / s.objectDistance : 0));
     if (power < 1e-12) throw std::invalid_argument("NA не определена для коллимированного выходного пучка");
@@ -659,7 +670,7 @@ ParaxialTransfer centeredTransfer(const SequentialSystem& s, const Catalog& cat,
     bool rolled = false;
     for (size_t i = 0; i < end; ++i) {
         const auto& surface = s.surfaces[i];
-        if (surface.tilt.norm2() > 0 || surface.decenter.norm2() > 0)
+        if (surface.enabled && (surface.tilt.norm2() > 0 || surface.decenter.norm2() > 0))
             throw std::invalid_argument("Для наклонённых и смещённых поверхностей используйте дифференциальный первый порядок");
         const auto& coordinates = surface.coordinates;
         if (coordinates.mode != CoordinateMode::None) {
@@ -668,10 +679,10 @@ ParaxialTransfer centeredTransfer(const SequentialSystem& s, const Catalog& cat,
                 throw std::invalid_argument("Для локальных и неосесимметричных поверхностей используйте дифференциальный первый порядок");
             rolled |= coordinates.tilt.z != 0;
         }
-        if (!surface.coordinateOnly && (surface.profile != SurfaceProfile::Standard ||
+        if (surface.enabled && !surface.coordinateOnly && (surface.profile != SurfaceProfile::Standard ||
             (rolled && surface.aperture.shape != ApertureShape::Circle)))
             throw std::invalid_argument("Для локальных и неосесимметричных поверхностей используйте дифференциальный первый порядок");
-        if (!surface.coordinateOnly) {
+        if (!surface.coordinateOnly && surface.enabled) {
             const double before = n;
             const int incomingDirection = direction;
             if (surface.kind == SurfaceKind::Mirror) {
@@ -771,7 +782,7 @@ double autofocus(SequentialSystem& s, const Catalog& c) {
         throw std::runtime_error("Collimated rays cannot be focused");
     double distance = -num / den;
     const bool reflected = std::count_if(s.surfaces.begin(), s.surfaces.end(),
-        [](const Surface& surface) { return surface.kind == SurfaceKind::Mirror; }) % 2 != 0;
+        [](const Surface& surface) { return surface.enabled && surface.kind == SurfaceKind::Mirror; }) % 2 != 0;
     if ((reflected ? distance > 0 : distance < 0) || !std::isfinite(distance))
         throw std::runtime_error("Виртуальный фокус вне расчётного пространства изображения");
     s.surfaces.back().thickness = distance;

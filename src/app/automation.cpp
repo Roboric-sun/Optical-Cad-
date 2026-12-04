@@ -270,7 +270,7 @@ static QJsonObject calculateRequest(const QJsonObject& request) {
             result["image_projection"] = "virtual";
             result["analysis_warning"] = "Zemax: виртуальная плоскость, доступна геометрическая проекция.";
         }
-        const auto frames=sequentialFrames(s,c);result["image_origin_world_mm"]=vector(frames.image.position);
+        const auto frames=sequentialFrames(s,c);result["image_origin_world_mm"]=vector(frames.image.position-globalCoordinateOrigin(project));
         if (s.afocalImageSpace) result["image_z_mm"] = frames.image.position.z;
         result["spot_coordinates"] = s.afocalImageSpace ? "output angles" :
                                      s.imageTilt.norm2() != 0 ? "projected image XY" :
@@ -372,13 +372,14 @@ static QJsonObject calculateRequest(const QJsonObject& request) {
                     : path.points[i] - Vec3{0,0,frame.position.z};
                 points.append(vector(point));
             }
-            QJsonArray world;for(const auto& point:path.points)world.append(vector(point));
+            QJsonArray world;for(const auto& point:path.points)world.append(vector(point-globalCoordinateOrigin(project)));
             QJsonObject sample{{"points_world_mm",world},{"image_local_mm",vector(path.imageLocal)},{"field",double(fi)},{"pupil_x",pupil.x},{"pupil_y",pupil.y},{"complete",path.status==TraceStatus::Complete},
-                {"points",points},{"status",int(path.status)},{"opl_mm",path.opl},{"origin_mm",vector(launched.origin)},
+                {"points",points},{"status",int(path.status)},{"opl_mm",path.opl},{"origin_mm",vector(launched.origin-globalCoordinateOrigin(project))},
                 {"direction",vector(launched.direction)},{"power",path.power},
                 {"bulk_absorbed_power",path.bulkAbsorbedPower},
-                {"exit_point_mm",vector(path.exitPoint)},{"exit_direction",vector(path.exitDirection)},
-                {"image_mm",vector(path.image)},{"exit_index",path.index}};
+                {"exit_point_mm",vector(path.exitPoint-globalCoordinateOrigin(project))},{"exit_direction",vector(path.exitDirection)},
+                {"image_mm",vector(path.image-globalCoordinateOrigin(project))},{"exit_index",path.index}};
+            if(path.status!=TraceStatus::Complete){sample.remove("image_mm");sample.remove("image_local_mm");}
             if (path.exitPolarization)
                 sample["exit_polarization"] = QJsonObject{{"axis", vector(path.exitPolarization->axis)},
                                                            {"stokes", vector(path.exitPolarization->stokes)}};
@@ -418,6 +419,11 @@ static QJsonObject calculateRequest(const QJsonObject& request) {
     else throw std::invalid_argument("Unknown operation: "+operation.toStdString());
     if(operation=="autofocus"||operation=="optimize")
         result["project"]=QJsonDocument::fromJson(serializeProject(project)).object();
+    if(requiresFormalGeometry(s)){result["formal_solution"]=true;result["physical_valid"]=false;result["analysis_warning"]="Формальное решение: физически недостоверная геометрия. " + result.value("analysis_warning").toString();}
+    if(project.workspace.contains("globalOriginSurface")){
+        const auto origin=globalCoordinateOrigin(project);result["reporting_origin_world_mm"]=vector(origin);
+        if(result.value("image_z_mm").isDouble())result["image_z_mm"]=result.value("image_z_mm").toDouble()-origin.z;
+    }
     return result;
 }
 
@@ -427,7 +433,7 @@ QJsonObject executeRequest(const QJsonObject& request) {
     const auto warning = zemaxAnalysisWarning(workspace);
     if (!warning.isEmpty()) {
         result["experimental"] = true;
-        result["analysis_warning"] = warning;
+        result["analysis_warning"] = result.value("analysis_warning").toString()+warning;
         result["import_warnings"] = workspace.value("zemaxImport").toObject().value("warnings").toArray();
     }
     return result;

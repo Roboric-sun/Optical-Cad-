@@ -105,10 +105,12 @@ int main(int argc,char** argv) {
             {"MODE SEQ","MODE NSC"},{"UNIT MM","UNIT UNKNOWN"},{"TYPE STANDARD","TYPE NONSEQCO"},
             {"N-BK7","MISSING_GLASS"},{"N-BK7 0","N-BK7 1"},{"SURF 2","SURF 9"},
             {"PWAV 2","PWAV 4"},{"ENPD 10","ENPD nan"},{"CURV -0.02","CURV inf"},
-            {"DIAM 12.5","DIAM -1"},{"DISZ 5\n","DISZ -2\n"},{"VCYN 0 0 0","VCYN 0 .1 0"},
+            {"DIAM 12.5","DIAM -1"},{"VCYN 0 0 0","VCYN 0 .1 0"},
             {"DISZ INFINITY","DISZ 0"},{"TOFF 0 0 0 0 0 0 0","TOFF 1 0 0 0 0 0 0"},
             {"ENVD 20 1","ENVD 25 1"},{"FTYP 0","FTYP 3"},
             {"FLAP 0 12.5 0","FLAP 0 -1 0"}};
+        changed=bytes;changed.replace("DISZ 5\n","DISZ -2\n");
+        check(importZemax(changed).system.surfaces[0].thickness==-2,"Signed imported interval retained for formal tracing");
         for(const auto& [from,to]:invalid) {changed=bytes;changed.replace(from,to);rejects(changed,"unsupported/malformed prescription accepted");}
         for(const auto& extra:{"MNUM 2 1\n","UNKNOWN 1\n","SQAP -2 2\n"})
             rejects(bytes+extra,"unsupported feature silently ignored");

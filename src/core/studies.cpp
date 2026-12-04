@@ -657,6 +657,7 @@ ToleranceReport runTolerances(const OpticalDesign& base, const std::vector<Confi
         double worst = 0;
         for (const auto& config : all) {
             const auto d = toleranceRealization(base, config, plan, sample, compensated);
+            if(requiresFormalGeometry(d.system))throw std::invalid_argument("Формальная геометрия не считается физически годным образцом");
             worst = std::max(worst, evaluateMerit(d.system, d.catalog, quality).score);
         }
         return worst;

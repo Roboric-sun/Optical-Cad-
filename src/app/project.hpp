@@ -16,6 +16,7 @@ struct Project {
     std::optional<optics::TolerancePlan> tolerance;
     std::optional<optics::ThermalStudy> thermalStudy;
 };
+optics::Vec3 globalCoordinateOrigin(const Project&);
 QString zemaxAnalysisWarning(const QJsonObject& workspace);
 QByteArray serializeProject(const Project&);
 Project deserializeProject(const QByteArray&, bool validate = true);

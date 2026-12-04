@@ -41,6 +41,7 @@ class Window : public QMainWindow {
   protected:
     void closeEvent(QCloseEvent*) override;
     void resizeEvent(QResizeEvent*) override;
+    bool eventFilter(QObject*, QEvent*) override;
 
   private:
     Project project_;
@@ -119,6 +120,10 @@ class Window : public QMainWindow {
     void addObject(optics::ObjectKind);
     void addSource(optics::SourceShape);
     void removeRow();
+    void copySurfaces();
+    void pasteSurfaces();
+    void removeSurfaces();
+    void autoApertures();
     bool addSurface();
     void addLens();
     void moveSurface(int);

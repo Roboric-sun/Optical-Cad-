@@ -147,7 +147,7 @@ size_t solveGUIChecks(Window& w, const QString& dir) {
     w.findChild<QAbstractButton*>("addSurfaceButton")->click();
     check(w.project().system.solves[0].surface == 2 && w.project().system.solves[0].reference == 0, "Insertion reindexes pickup source and target in the GUI");
     table->setCurrentCell(3,3);
-    for (auto* b : w.findChildren<QToolButton*>()) if (b->text() == "Вверх") { b->click(); break; }
+    QTest::keyClick(table,Qt::Key_Up,Qt::ControlModifier);
     check(w.project().system.solves[0].surface == 1 && w.project().system.solves[0].reference == 0, "Moving a surface preserves its pickup identity");
     table->setCurrentCell(2,3);
     w.findChild<QAbstractButton*>("deleteSurfaceButton")->click();

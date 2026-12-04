@@ -25,11 +25,14 @@ class RibbonGroup : public QWidget {
     QToolButton* large(const QString& icon, const QString& text, std::function<void()> action,
                        const QString& id = {});
     QVBoxLayout* column();
+    void setCompact(bool);
     QToolButton* small(QVBoxLayout*, const QString& icon, const QString& text,
                        std::function<void()> action, const QString& id = {});
 
   private:
     QHBoxLayout* commands_;
+    QWidget* body_;
+    QToolButton* compact_;
 };
 
 class OfficeTitleBar : public QWidget {

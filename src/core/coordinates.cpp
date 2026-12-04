@@ -12,7 +12,7 @@ bool hasCoordinates(const SequentialSystem& s) {
     return s.objectTilt.norm2() != 0 || s.imageTilt.norm2() != 0 ||
         std::any_of(s.surfaces.begin(), s.surfaces.end(), [automatic](const Surface& a) {
         return a.coordinates.mode != CoordinateMode::None ||
-               (automatic && a.kind == SurfaceKind::Mirror && (a.tilt.norm2() != 0 || a.decenter.norm2() != 0));
+               (automatic && a.enabled && a.kind == SurfaceKind::Mirror && (a.tilt.norm2() != 0 || a.decenter.norm2() != 0));
     });
 }
 SequentialFrames sequentialFrames(const SequentialSystem& s,const Catalog& c) {
@@ -47,8 +47,10 @@ SequentialFrames sequentialFrames(const SequentialSystem& s) {
             axis=axis.compose(local);
         }
         out.nominal.push_back(axis);
-        out.surfaces.push_back(axis.compose(RigidFrame::fromPose({a.decenter,a.tilt})));
-        if (automatic && a.kind == SurfaceKind::Mirror) {
+        auto own = RigidFrame::fromPose({a.decenter,a.tilt});
+        if (a.poseOrder == CoordinateOrder::TiltThenTranslate) own.position = own.rotate(a.decenter);
+        out.surfaces.push_back(axis.compose(own));
+        if (automatic && a.enabled && a.kind == SurfaceKind::Mirror) {
             const auto& mirror = out.surfaces.back();
             const Vec3 normal = mirror.basis[2];
             const Vec3 incoming = axis.basis[2];

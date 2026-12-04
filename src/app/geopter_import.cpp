@@ -243,9 +243,9 @@ QByteArray exportGeopter(const Project& project, bool preserveNative) {
     if (!errors.empty()) throw std::invalid_argument(errors.front());
     if(!project.configurations.empty()||project.tolerance||std::any_of(project.catalog.materials.begin(),project.catalog.materials.end(),[](const auto& m){return m.indexOffset!=0;}))throw std::invalid_argument("Export a standalone nominal state without tolerance metadata to Geopter");
     if(hasCoordinates(s)||usesAdvancedSurfaces(s))throw std::invalid_argument("Geopter export does not support coordinate breaks");
-    if (!preserveNative && (s.rayAiming != RayAiming::Legacy || s.pupilApodization != 0 ||
+    if (!preserveNative && (s.formalGeometry || s.objectSemiDiameter!=0 || s.imageSemiDiameter!=0 || s.rayAiming != RayAiming::Legacy || s.pupilApodization != 0 ||
         std::any_of(s.surfaces.begin(), s.surfaces.end(), [](const Surface& surface) {
-            return !surface.clipSemiDiameter || surface.clearRadius != 0 || surface.obscurationOuter != 0 ||
+            return !surface.enabled || surface.poseOrder!=CoordinateOrder::TranslateThenTilt || !surface.clipSemiDiameter || surface.clearRadius != 0 || surface.obscurationOuter != 0 ||
                    surface.idealFocalLength != 0 || surface.coordinateOnly;
         })))
         throw std::invalid_argument("Экспорт без расширения Optical CAD потеряет параметры трассировки");

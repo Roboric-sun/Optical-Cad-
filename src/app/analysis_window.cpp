@@ -1,6 +1,7 @@
 #include "analysis_window.hpp"
 #include "number_input.hpp"
 #include <QComboBox>
+#include <QCheckBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -60,6 +61,11 @@ AnalysisWindow::AnalysisWindow(View view, QWidget* parent)
     zoom->setValue(1);
     zoom->setSingleStep(.1);
     form->addRow("Масштаб", zoom);
+    auto* projection=new QComboBox;projection->setObjectName("independentProjection");projection->addItems({"ZY","ZX","XY"});
+    form->addRow("Проекция схемы",projection);projection->setEnabled(view==View::Layout);
+    auto* equal=new QCheckBox("Одинаковый масштаб геометрических осей");equal->setChecked(true);equal->setEnabled(view==View::Layout);form->addRow(equal);
+    auto* marker=new QComboBox;marker->setObjectName("spotMarker");marker->addItems({"Точка","Крест","Квадрат"});
+    form->addRow("Символ луча",marker);marker->setEnabled(view==View::Spot);
     auto* points = new DecimalSpinBox;
     points->setRange(.5, 10);
     points->setValue(2);
@@ -74,7 +80,12 @@ AnalysisWindow::AnalysisWindow(View view, QWidget* parent)
     plot_ = new PlotWidget(view);
     plot_->independent = true;
     layout->addWidget(plot_, 1);
+    auto* coordinates=new QLabel;coordinates->setObjectName("cursorCoordinates");layout->addWidget(coordinates);
     setWidget(panel);
+    connect(plot_,&PlotWidget::cursorPosition,coordinates,&QLabel::setText);
+    connect(equal,&QCheckBox::toggled,this,[this](bool on){plot_->equalLayoutAxes=on;if(on)plot_->zoomX=plot_->zoomY=1;plot_->update();});
+    connect(projection,&QComboBox::currentIndexChanged,this,[this](int i){plot_->layoutProjection=i;plot_->update();});
+    connect(marker,&QComboBox::currentIndexChanged,this,[this](int i){plot_->markerShape=i;plot_->update();});
     connect(units, &QComboBox::currentIndexChanged, this, [this](int i) {
         plot_->spotInMillimeters = i != 0;
         plot_->update();

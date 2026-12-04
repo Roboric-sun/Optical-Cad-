@@ -11,6 +11,8 @@ private:
  std::array<QLineEdit*,7> xy_;
  std::array<QLineEdit*,10> even_;
  QCheckBox* clipDiameter_;
- QComboBox *profile_,*aperture_;
+     QComboBox *profile_,*aperture_,*interaction_,*poseOrder_;
+    QCheckBox* enabled_;
+    QDoubleSpinBox *focal_,*radiusX_,*conicX_,*conic_;
  QDoubleSpinBox *radius_,*rotation_,*semi_,*x_,*y_,*obscuration_,*clearRadius_;
 };

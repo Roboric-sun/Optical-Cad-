@@ -50,6 +50,8 @@ void readStudies(const QJsonObject& root,Project& p){
     }
 }
 void reindexStudies(Project& p,const std::vector<size_t>& map){
+    const int origin=p.workspace.value("globalOriginSurface").toInt(-1);
+    if(origin>=0){if(size_t(origin)>=map.size() || map[origin]==SIZE_MAX)p.workspace.remove("globalOriginSurface");else p.workspace["globalOriginSurface"]=int(map[origin]);}
     auto removed=[&](DesignTarget t){return surfaceTarget(t)&&(t.index>=map.size()||map[t.index]==SIZE_MAX);};
     for(auto& c:p.configurations){std::erase_if(c.values,[&](const auto& v){return removed(v.target);});for(auto& v:c.values)if(surfaceTarget(v.target))v.target.index=map.at(v.target.index);
         std::erase_if(c.materials,[&](const auto& m){return m.surface>=map.size()||map[m.surface]==SIZE_MAX;});for(auto& m:c.materials)m.surface=map.at(m.surface);}
